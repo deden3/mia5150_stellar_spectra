@@ -21,24 +21,24 @@ python3.11 -m venv .venv-mlp
 training environment. Use it instead of `requirements-mlp.txt` to recreate that
 full environment. Other operating systems may need different package builds.
 
-Download the prepared spectra from the
-[MLP data release](https://github.com/deden3/mia5150_stellar_spectra/releases/tag/mlp-data-v1).
-The arrays are release assets because they exceed GitHub's ordinary Git file limit.
-Using the GitHub CLI:
+The large spectra arrays have **not been uploaded**. They exceed GitHub's ordinary
+Git file limit; publishing them as release assets is pending explicit approval.
+On the original Mac, copy the prepared array from the existing project:
 
 ```sh
-gh release download mlp-data-v1 --repo deden3/mia5150_stellar_spectra --pattern X_mlp.npy --dir Data/stellar_data
+cp /Users/davideden/Desktop/MIA5150/Data/stellar_data/X_mlp.npy Data/stellar_data/
 .venv-mlp/bin/python scripts/verify_data.py
 .venv-mlp/bin/python Proposal_Code/mlp.py
 ```
 
-Alternatively, download `X_mlp.npy` through the release page into `Data/stellar_data`.
+On another machine, obtain the same `X_mlp.npy` file from the dataset owner and
+place it in `Data/stellar_data` before running these commands.
 Targets, split indices, and scalers are already tracked in this repository.
 Training uses CUDA when available and CPU otherwise; `--device cpu` explicitly
 matches the recorded run. The maximum is 200 epochs with early stopping after
 15 consecutive epochs without validation improvement. Each run gets a new folder.
 
-To rebuild the prepared data, also download `X.npy` from the same release;
+To rebuild the prepared data, also copy `X.npy` from the original project's `Data/stellar_data` folder;
 `y.npy` is included in Git. Then install `requirements-preparation.txt` and run
 `Proposal_Code/dataset_mlp.py`. This overwrites the prepared data files. The original
 preparation environment was not recorded; reuse the supplied arrays and splits

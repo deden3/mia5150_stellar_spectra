@@ -35,7 +35,7 @@ loss. The test subset is evaluated once, after this selection.
 Data is read from `Data/stellar_data` and results are saved under `runs`, both
 relative to the project root derived from the script location, independent of
 the terminal's working directory. The prepared `X_mlp.npy`, `y_mlp.npy`,
-`mlp_splits.npz`, and `mlp_scalers.npz` files are available from the repository and data release (see the root README); reuse them to
+`mlp_splits.npz`, and `mlp_scalers.npz` files are described in the root README, including how to obtain the large local array; reuse them to
 retain the original preprocessing and split.
 
 The network is 4000 → 256 → 128 → 64 → 3, with ReLU hidden activations and

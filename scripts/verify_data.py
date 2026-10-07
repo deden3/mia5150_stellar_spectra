@@ -9,7 +9,7 @@ required = ['X_mlp.npy', 'y_mlp.npy', 'mlp_splits.npz', 'mlp_scalers.npz', 'mlp_
 for name in required + (['X.npy', 'y.npy'] if (root / 'X.npy').exists() else []):
     path = root / name
     if not path.is_file():
-        raise SystemExit(f'Missing {path}. Download the data release; see README.md.')
+        raise SystemExit(f'Missing {path}. Copy the required data file; see README.md.')
     digest = hashlib.sha256()
     with path.open('rb') as handle:
         for block in iter(lambda: handle.read(8 * 1024 * 1024), b''):

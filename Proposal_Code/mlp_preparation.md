@@ -1,7 +1,7 @@
 # MLP data preparation
 
-From the repository root, install `requirements-preparation.txt`, download
-`X.npy` from the data release, then run `.venv-mlp/bin/python Proposal_Code/dataset_mlp.py`. Settings are at the top of the script.
+From the repository root, install `requirements-preparation.txt`, copy
+`X.npy` from the original project (see the root README), then run `.venv-mlp/bin/python Proposal_Code/dataset_mlp.py`. Settings are at the top of the script.
 This replaces the prepared MLP files, leaving X.npy and y.npy unchanged.
 No neural network is trained.
 
@@ -41,5 +41,3 @@ y_train_scaled = (y[train_ids] - scalers['y_mean']) / scalers['y_scale']
 The split is stratified by Class and random by row, not by star identity; repeated observations of the
 same star have not been ruled out. This is a new split of previously explored
 combined data, not preservation of the original held-out set.
-
-
