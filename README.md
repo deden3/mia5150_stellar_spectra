@@ -2,7 +2,7 @@
 
 PyTorch regression of Teff, FeH, and logg from 4,000 median-normalized spectral bins.
 This repository contains the training and preparation code, saved splits and target
-scalers, and the completed CPU run `mlp_20261006_195352_572032`.
+scalers, the selected CPU run `mlp_20261007_165336_712052`, and the original baseline.
 
 ## Setup and train
 
@@ -44,7 +44,20 @@ To rebuild the prepared data, also copy `X.npy` from the original project's `Dat
 preparation environment was not recorded; reuse the supplied arrays and splits
 for the closest reproduction of the saved run.
 
-## Latest completed run
+## Selected setup
+
+Training defaults match [run mlp_20261007_165336_712052](runs/mlp_20261007_165336_712052):
+shared `4000 → 512 → 256 → 128 → 3` layers with BatchNorm, ReLU, and dropout
+0.1 after each hidden linear layer; AdamW learning rate 0.0003 and weight decay
+0.0001; batch size 128; seed 42; equal target loss weights; and median-only inputs.
+ReduceLROnPlateau uses factor 0.5, patience 5, threshold 0, and minimum rate 0.00001.
+Checkpoint selection and early stopping use unweighted validation MSE.
+Run `.venv-mlp/bin/python Proposal_Code/mlp.py --device cpu` to use this setup.
+The saved checkpoint loads directly into `make_model()` in evaluation mode.
+Its best validation MSE was 0.074265. The run folder includes the checkpoint,
+configuration, history, split IDs, predictions, metrics, plots, and TensorBoard events.
+
+## Recorded baseline run
 
 The run used seed 42, batch size 128, AdamW with learning rate 0.001 and weight
 decay 0.0001, and architecture `4000 → 256 → 128 → 64 → 3`.
@@ -73,7 +86,9 @@ results without downloading the large spectra arrays or retraining.
 
 Open http://localhost:6006. The checkpoint stores model weights, target names,
 target scaling, configuration, and the best epoch. For inference, reconstruct
-`make_model()` from `Proposal_Code/mlp.py`, load `model_state`, use evaluation mode,
+the original `4000 → 256 → 128 → 64 → 3` network with ReLU after each hidden
+layer (the current `make_model()` uses the selected wider architecture),
+load `model_state`, use evaluation mode,
 and undo target scaling with `prediction * y_scale + y_mean`. Inputs must have
 4,000 bins in W0–W3999 order and be divided by each spectrum's positive median.
 
