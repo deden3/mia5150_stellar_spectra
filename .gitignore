@@ -2,5 +2,5 @@
 __pycache__/
 *.py[cod]
 .DS_Store
-Data/stellar_data/X.npy
-Data/stellar_data/X_mlp.npy
+Data/
+runs/
