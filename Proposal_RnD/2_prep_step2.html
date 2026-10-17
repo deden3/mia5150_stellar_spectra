@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Preparation step 2 — MLP training and prediction data</title>
+<style>
+  :root { color-scheme:light; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:#f3f6fa; color:#203044; font:16px/1.7 system-ui,sans-serif; }
+  main { max-width:1080px; margin:32px auto; padding:40px; background:white; border:1px solid #dce4ec; border-radius:12px; }
+  h1 { font-size:2rem; line-height:1.25; } h2 { margin-top:2.4rem; font-size:1.45rem; } h3 { font-size:1.1rem; }
+  a { color:#155e75; } .meta,figcaption { color:#52647a; }
+  .note { padding:16px 20px; background:#edf7fa; border-left:4px solid #155e75; margin:20px 0; }
+  .history { background:#fff7e8; border-color:#ad720d; }
+  table { border-collapse:collapse; width:100%; margin:16px 0; font-size:.94rem; }
+  th,td { text-align:left; padding:10px 12px; border-bottom:1px solid #dce4ec; vertical-align:top; }
+  th { background:#eef3f7; } .scroll { overflow-x:auto; }
+  code { font-size:.9em; overflow-wrap:anywhere; }
+  pre { background:#152637; color:#e4eff8; padding:18px; border-radius:6px; overflow-x:auto; line-height:1.5; }
+  pre code { overflow-wrap:normal; }
+  .flow { display:flex; flex-wrap:wrap; gap:10px; margin:20px 0; }
+  .flow span { background:#edf3f7; border:1px solid #dce4ec; border-radius:5px; padding:10px; }
+  @media(max-width:700px) { main { margin:0; padding:20px; border:0; border-radius:0; } }
+  @media print { body { background:white; } main { margin:0; padding:0; border:0; max-width:none; } h2 { break-after:avoid; } pre { white-space:pre-wrap; } }
+</style>
+</head>
+<body><main>
+<header>
+  <p class="meta">Historical preparation record · Recorded 30 September 2026</p>
+  <p><a href="prep_step1.html">← Preparation step 1: combined data and class labels</a></p>
+  <h1>Preparation step 2: data for MLP training and prediction</h1>
+  <p>This continues the creation of <code>X.npy</code> and <code>y.npy</code>. It documents the final agreed workflow in <a href="dataset_mlp.py">dataset_mlp.py</a>, including the reasons for each operation and the decisions changed during discussion.</p>
+</header>
+<div class="note"><strong>Current state: data preparation is complete; network training has not started.</strong>
+  X uses per-spectrum median normalization only. Targets remain in physical units on disk.
+  Class-stratified split indices and training-only target scaling statistics are saved for future training.</div>
+<p><strong>Data folder:</strong><br><code>C:\Users\top\OneDrive\uOttawa\uOttawa.MIA5150_GenAI_and_LLM\Project\Data\stellar_data</code></p>
+<nav aria-label="Contents"><a href="#task">Prediction task</a> · <a href="#load">Loading</a> · <a href="#split">Splits</a> · <a href="#x">X normalization</a> · <a href="#y">Target scaling</a> · <a href="#files">Saved files</a> · <a href="#future">Future training</a> · <a href="#history">Decision history</a></nav>
+<div class="flow" aria-label="Preparation flow"><span>Load X and y</span><span>→ Select three targets</span><span>→ Stratify row indices</span><span>→ Fit target scaler on train</span><span>→ Normalize each spectrum</span><span>→ Save arrays and metadata</span></div>
+
+<section id="task">
+<h2>1. Define the prediction task</h2>
+<p>The future network receives a spectrum of 4,000 values and predicts one vector of three actual stellar parameters:</p>
+<pre><code>[W0, W1, ..., W3999] → MLP → [Teff, FeH, logg]</code></pre>
+<p>This is <strong>joint regression</strong>, not prediction of the cluster labels 1, 2, and 3. The same network has three continuous outputs.</p>
+<table><thead><tr><th>Field</th><th>Role</th><th>Units or interpretation</th></tr></thead><tbody>
+<tr><td>W0–W3999</td><td>Model inputs</td><td>Ordered spectral bins; normalize each full spectrum by its median</td></tr>
+<tr><td>Teff</td><td>Target 0</td><td>Effective temperature in kelvin</td></tr>
+<tr><td>FeH</td><td>Target 1</td><td>[Fe/H], logarithmic iron-to-hydrogen abundance relative to the Sun, in dex</td></tr>
+<tr><td>logg</td><td>Target 2</td><td>Base-10 logarithm of gravity expressed in cm/s²</td></tr>
+<tr><td>Class</td><td>Split stratification only</td><td>Previously derived joint-parameter cluster ID</td></tr>
+<tr><td>U, SNR</td><td>Excluded</td><td>Not inputs or regression targets in this preparation</td></tr>
+</tbody></table>
+<h3>What “dex” means</h3>
+<p>Dex describes a base-10 logarithmic difference: 1 dex is a factor of 10, 2 dex a factor of 100, and 0.3 dex approximately a factor of 2. FeH = −1 means the iron-to-hydrogen ratio is one tenth of the solar ratio. logg = 4 corresponds to gravity of 10,000 cm/s². FeH and logg are already logarithmic; preparation does not take another logarithm.</p>
+</section>
+
+<section id="load">
+<h2>2. Load and validate the combined arrays</h2>
+<p><code>prepare_data()</code> reads the named structured arrays from step 1. X is opened with <code>mmap_mode='r'</code> to access the large file without eagerly copying it all into memory. <code>max_header_size=200_000</code> accommodates its 4,000 field names.</p>
+<pre><code>X_named = np.load(DATA / 'X.npy', mmap_mode='r', max_header_size=200_000)
+y_named = np.load(DATA / 'y.npy', allow_pickle=False)
+
+X = structured_to_unstructured(X_named, copy=False)
+y = structured_to_unstructured(y_named[['Teff', 'FeH', 'logg']]).astype(np.float32)</code></pre>
+<p>The model needs ordinary numerical matrices rather than records with named fields. The working shapes are <code>X: (51421, 4000)</code> and <code>y: (51421, 3)</code>. The order of the three targets is fixed throughout preparation, training, and prediction.</p>
+<p>Checks ensure X contains exactly W0 through W3999 in order, X/y row counts match, targets are finite and not approximately the −9999 missing-value sentinel, and there are enough rows for the requested split. Class values must be among 1, 2, and 3. The normalization helper separately checks spectra are finite with positive medians.</p>
+<p>No rows are removed. Original X.npy and y.npy are read but not modified. Matching counts verifies dimensions; actual pairing relies on the alignment established when those files were combined.</p>
+</section>
+
+<section id="split">
+<h2>3. Select a class-stratified training, validation, and test split</h2>
+<p>The agreed sizes are <strong>35,000 training</strong>, <strong>5,000 validation</strong>, and <strong>11,421 testing</strong>. This is a new split across all combined rows; it replaces the original train/test membership for the MLP workflow.</p>
+<p>Only row indices are split. Each selected row number is later applied to both X and y, keeping the spectrum and its target vector paired. Neither saved matrix is physically shuffled.</p>
+<pre><code>indices = np.arange(len(y))
+train_ids, remaining_ids = train_test_split(
+    indices, train_size=35_000, stratify=classes, random_state=42,
+)
+validation_ids, test_ids = train_test_split(
+    remaining_ids, train_size=5_000,
+    stratify=classes[remaining_ids], random_state=42,
+)</code></pre>
+<p>The first split reserves training rows and leaves 16,421 rows. The second splits that remainder into validation and test. <code>stratify</code> preserves approximate class proportions in both operations; randomness selects the actual members, and seed 42 makes those choices reproducible for the same input and software behavior.</p>
+<table><thead><tr><th>Subset</th><th>Class 1</th><th>Class 2</th><th>Class 3</th><th>Total</th></tr></thead><tbody>
+<tr><td>Full data</td><td>5,529</td><td>31,085</td><td>14,807</td><td>51,421</td></tr>
+<tr><td>Training</td><td>3,763</td><td>21,158</td><td>10,079</td><td>35,000</td></tr>
+<tr><td>Validation</td><td>538</td><td>3,023</td><td>1,439</td><td>5,000</td></tr>
+<tr><td>Test</td><td>1,228</td><td>6,904</td><td>3,289</td><td>11,421</td></tr>
+</tbody></table>
+<p>The original proportions are approximately 10.75%, 60.45%, and 28.80%. They are retained rather than forcing equal class sizes. Tiny differences arise from integer rounding.</p>
+<p><strong>Reasoning:</strong> an ordinary random split can accidentally over- or under-represent a group. Stratification controls that source of imbalance. It does not guarantee identical Teff, FeH, logg, or spectral distributions within each group, and it does not establish independence between repeated observations of the same star.</p>
+<p>The executed verification confirmed exact split sizes, no overlapping row indices, and complete coverage of all 51,421 rows. Class was derived during pooled-data exploration; using it for sampling does not turn it into an independent physical classification or an MLP target.</p>
+</section>
+
+<section id="x">
+<h2>4. Normalize each spectrum by its own median</h2>
+<p>For spectrum i and bin j, preparation computes:</p>
+<pre><code>median_i = median of the 4000 values in spectrum i
+X_mlp[i, j] = X[i, j] / median_i</code></pre>
+<p>For example, <code>[10, 20, 30]</code> becomes <code>[0.5, 1.0, 1.5]</code>. Multiplying all original values by the same positive constant produces the same normalized spectrum.</p>
+<p><strong>Reasoning:</strong> this removes overall amplitude as a dominant difference between stars while retaining relative spectral shape, flux ratios, and the zero level. It is a modeling assumption that absolute amplitude is not needed for this task; it is not continuum fitting or a wavelength-dependent correction.</p>
+<p>The observed spectra were finite and all had positive medians. Their median-flux first and 99th percentiles were approximately 4.63 and 671.17, indicating substantial amplitude variation. The median is less sensitive than the minimum or maximum to isolated extreme pixels, although this normalization does not remove those pixels.</p>
+<pre><code>spectra = np.asarray(spectra, dtype=np.float64)
+medians = np.median(spectra, axis=1, keepdims=True)
+normalized = spectra / medians</code></pre>
+<p><code>axis=1</code> operates across wavelength bins within each row. <code>keepdims=True</code> keeps one median per row in a shape that broadcasts correctly. Calculations use float64; the prepared array is saved as float32 to reduce storage and support later neural-network input.</p>
+
+<h3>Why not scale each spectrum to [0, 1]?</h3>
+<p>That would be min–max normalization, not StandardScaler:</p>
+<pre><code>min_max_value = (value - spectrum_min) / (spectrum_max - spectrum_min)</code></pre>
+<p>Min–max normalization shifts the zero level and depends on the extreme pixels. A large spike can compress most other values into a narrow range. Median normalization only divides by a common positive factor. MLP inputs do not have to be bounded between 0 and 1. StandardScaler and MinMaxScaler also normally act on columns across samples, so using them per spectrum would require a different arrangement.</p>
+
+<h3>Why is per-bin StandardScaler commented out?</h3>
+<p>It was initially proposed to subtract each wavelength bin's training mean and divide by its training standard deviation. This can put features on comparable scales, but it is optional and can amplify noise in a low-variation bin. The user chose median-only normalization and no comparison experiment at this stage.</p>
+<div class="note"><strong>Final X decision:</strong> per-bin fitting, transformation, and saved X-scaler fields are commented out. There is no X mean subtraction, per-bin variance scaling, min–max transformation, clipping, or pooling. All 4,000 bins are retained.</div>
+<p>The files were regenerated after this decision. Every saved spectrum was checked to have median approximately 1. Because each row uses only its own median, this operation needs no population statistics from either training or test data.</p>
+</section>
+
+<section id="y">
+<h2>5. Fit and save target scaling; keep y in actual units</h2>
+<pre><code>y_scaler = StandardScaler().fit(y[train_ids].astype(np.float64))</code></pre>
+<p><code>fit()</code> calculates three training means and three training standard deviations, one for each target. StandardScaler uses population variance (ddof=0); a constant target would receive a scale of 1. This line does not transform y.</p>
+<p><strong>Reasoning:</strong> Teff is numerically in the thousands while FeH and logg are on much smaller scales. A joint squared-error loss in raw units could be dominated by temperature simply because of its numerical units. Target standardization makes errors comparable relative to each target's training variation; it does not assign a physically optimal importance to each parameter.</p>
+<p>At this stage, <code>y_mlp.npy</code> still stores the <strong>actual values</strong>. The scaler parameters are saved for use by the future training code:</p>
+<pre><code># Later, before evaluating the training loss:
+y_scaled = (y_actual - y_mean) / y_scale
+
+# Later, after predicting with the trained network:
+prediction_actual = prediction_scaled * y_scale + y_mean</code></pre>
+<p>The same training-derived statistics must be applied to validation/test targets; they must not be independently refitted on each subset. Inverse scaling returns [Teff, FeH, logg] in K, dex, and dex. It does not exponentiate the two logarithmic targets.</p>
+</section>
+
+<section id="files">
+<h2>6. Write the prepared files and record how to use them</h2>
+<table><thead><tr><th>File</th><th>Contents</th><th>Shape / named entries</th></tr></thead><tbody>
+<tr><td><code>X_mlp.npy</code></td><td>Median-normalized inputs, float32</td><td>(51421, 4000)</td></tr>
+<tr><td><code>y_mlp.npy</code></td><td>Actual target values, float32</td><td>(51421, 3); Teff, FeH, logg</td></tr>
+<tr><td><code>mlp_splits.npz</code></td><td>Paired row selections</td><td>train, validation, test</td></tr>
+<tr><td><code>mlp_scalers.npz</code></td><td>Target scaling only</td><td>y_mean, y_scale, target_names</td></tr>
+<tr><td><code>mlp_preparation.json</code></td><td>Readable settings and split counts</td><td>Seed, method, row order, target units, normalization</td></tr>
+</tbody></table>
+<p>Unlike the named structured source arrays, the two prepared NPY files are ordinary two-dimensional matrices. Column order is therefore part of the saved preparation contract. Each row still refers to the same star as that row in the combined source files.</p>
+<h3>NPY versus NPZ</h3>
+<p>An NPY file stores one array. An NPZ file is a ZIP container of multiple named NPY arrays. For example, <code>splits['train']</code> retrieves the training index array. <code>np.savez()</code>, used here, creates an uncompressed archive; <code>np.savez_compressed()</code> would compress it.</p>
+<pre><code>with np.load(DATA / 'mlp_splits.npz') as splits:
+    train_ids = splits['train']
+    validation_ids = splits['validation']
+    test_ids = splits['test']
+
+with np.load(DATA / 'mlp_scalers.npz') as scalers:
+    y_mean = scalers['y_mean']
+    y_scale = scalers['y_scale']</code></pre>
+<p>There are no <code>x_mean</code> or <code>x_scale</code> entries in the current scaler file. All prepared files were regenerated after the final normalization decision, keeping the split and target statistics synchronized.</p>
+
+<h2>7. Preparation chunks are not training batches</h2>
+<p><code>BATCH_SIZE = 1024</code> controls how many spectra are normalized and written at once. This limits temporary memory use. <code>open_memmap()</code> creates the disk-backed X output, and <code>flush()</code> writes pending changes to disk.</p>
+<table><thead><tr><th>Preparation chunk</th><th>Future training mini-batch</th></tr></thead><tbody>
+<tr><td>1,024 rows processed at a time for file creation</td><td>Chosen later, for example 128 rows per optimizer update</td></tr>
+<tr><td>No model, loss, or gradient updates</td><td>Forward pass, regression loss, gradients, parameter update</td></tr>
+<tr><td>Not stored as separate batch files</td><td>Constructed by a data loader using saved split indices</td></tr>
+</tbody></table>
+<p>The files contain all rows, and the NPZ contains subset membership. Changing the future training mini-batch size does not require recreating these prepared arrays.</p>
+</section>
+
+<section id="future">
+<h2>8. How the future training and prediction stages will use this preparation</h2>
+<p>A proposed starting architecture is <strong>4000 → 256 → 128 → 64 → 3</strong>, with ReLU hidden layers and three linear outputs. This remains a proposal, not a trained or optimized network. Softmax and classification loss are inappropriate for these continuous targets.</p>
+<ol>
+<li>Load the prepared arrays and saved indices. Select corresponding X and y rows with the same index array.</li>
+<li>Standardize the targets with the saved training-only means and scales. X is already median-normalized; do not apply per-bin scaling.</li>
+<li>Construct training mini-batches and optimize a joint regression loss, such as MSE on standardized targets.</li>
+<li>Use validation for model choices and stopping. Reserve the test subset for the selected model's evaluation.</li>
+<li>Inverse-transform predictions and report separate errors for Teff, FeH, and logg in their actual units.</li>
+<li>For a new raw spectrum, preserve bin order, divide by its own positive median, run the trained model, and inverse-transform its three outputs.</li>
+</ol>
+<pre><code># Illustration for future training code; no model is trained here.
+X = np.load(DATA / 'X_mlp.npy', mmap_mode='r')
+y = np.load(DATA / 'y_mlp.npy')
+with np.load(DATA / 'mlp_splits.npz') as splits:
+    train_ids = splits['train']
+with np.load(DATA / 'mlp_scalers.npz') as scalers:
+    y_mean = scalers['y_mean']
+    y_scale = scalers['y_scale']
+
+# A future data loader selects small groups of these indices.
+batch_ids = train_ids[:128]
+X_batch = X[batch_ids]
+y_batch_scaled = ((y[batch_ids] - y_mean) / y_scale).astype(np.float32)
+
+# After the network exists:
+# prediction_actual = model_prediction_scaled * y_scale + y_mean</code></pre>
+<p>The split is random by row, not by object identity. Repeated observations of a star have not been ruled out. Earlier EDA and cluster construction used pooled data, so the new test subset is not an untouched external validation sample. These facts do not change the files, but limit how future evaluation should be described.</p>
+</section>
+
+<section id="history">
+<h2>9. Decisions made during preparation</h2>
+<table><thead><tr><th>Earlier approach</th><th>Final agreed approach</th><th>Reason</th></tr></thead><tbody>
+<tr><td>Preserve original test partition; split original training rows</td><td>35,000 / 5,000 / 11,421 across the combined data</td><td>User requested more training data and fixed subset sizes</td></tr>
+<tr><td>Random split without stratification</td><td>Class-stratified two-stage split</td><td>Preserve observed class proportions across subsets</td></tr>
+<tr><td>Median normalization plus per-bin standardization</td><td>Median normalization only</td><td>User requested commenting out per-bin scaling, with no experiment at this stage</td></tr>
+<tr><td>Long preparation script with extensive verification machinery</td><td>Shorter, commented five-step function</td><td>Prioritize readability; one-time checks were run separately</td></tr>
+</tbody></table>
+<p>Executed checks across these revisions included split coverage and non-overlap, target preservation, and the final median-normalization check. Earlier checks of zero training mean and unit variance described the now-disabled per-bin version; those are <strong>not</strong> expectations of the current X_mlp.npy.</p>
+<div class="note history"><strong>Current files supersede the earlier preparation.</strong> The normalization method in mlp_preparation.json is “per-spectrum median only; per-bin standardization disabled.” The code still contains commented per-bin lines for historical context; they do not execute.</div>
+<h3>Reproducing the current preparation</h3>
+<pre><code>py dataset_mlp.py</code></pre>
+<p>The script uses settings near its top and writes into the data folder. Running it again replaces the prepared MLP arrays, NPZ files, and JSON record; it does not change X.npy or y.npy. Recompute the saved target statistics if the training membership changes. The random seed helps reproducibility but does not guarantee identical results across every future software version.</p>
+<p class="meta">This page records preparation and agreed reasoning, not completed training results. Source of implementation details: <a href="dataset_mlp.py">dataset_mlp.py</a> and the saved preparation metadata. Read the preceding history in <a href="prep_step1.html">prep_step1.html</a>.</p>
+</section>
+</main></body>
+</html>

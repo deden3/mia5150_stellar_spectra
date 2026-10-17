@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Preparation step 1 — Stellar spectra and class labels</title>
+  <style>
+    :root { color-scheme: light; --ink:#203044; --muted:#52647a; --line:#dce4ec; --accent:#155e75; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:#f3f6fa; color:var(--ink); font:16px/1.65 system-ui,sans-serif; }
+    main { max-width:1100px; margin:32px auto; padding:40px; background:white; border:1px solid var(--line); border-radius:12px; }
+    h1 { font-size:2.1rem; line-height:1.2; } h2 { margin-top:2.3rem; font-size:1.45rem; }
+    h3 { font-size:1.1rem; } a { color:var(--accent); } .meta { color:var(--muted); }
+    .note { padding:16px 20px; background:#edf7fa; border-left:4px solid var(--accent); margin:20px 0; }
+    .caution { background:#fff7e8; border-color:#ad720d; }
+    .scroll { overflow-x:auto; } table { border-collapse:collapse; width:100%; margin:16px 0; font-size:.92rem; }
+    th,td { padding:9px 12px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top; }
+    th { background:#eef3f7; } td.num { text-align:right; font-variant-numeric:tabular-nums; }
+    code { font-size:.9em; overflow-wrap:anywhere; } pre { background:#152637; color:#e4eff8; padding:18px; border-radius:6px; overflow-x:auto; line-height:1.5; }
+    pre code { overflow-wrap:normal; } .flow { display:flex; flex-wrap:wrap; gap:10px; margin:20px 0; }
+    .flow span { background:#edf3f7; border:1px solid var(--line); padding:10px; border-radius:5px; }
+    figure { margin:24px 0; } img { max-width:100%; height:auto; } figcaption { color:var(--muted); font-size:.9rem; }
+    @media(max-width:700px) { main { margin:0; padding:20px; border:0; border-radius:0; } h1 { font-size:1.7rem; } }
+    @media print { body { background:white; } main { max-width:none; margin:0; padding:0; border:0; } pre { white-space:pre-wrap; } h2 { break-after:avoid; } }
+  </style>
+</head>
+<body><main>
+  <header>
+    <p class="meta">Historical preparation record · Recorded 30 September 2026</p>
+    <h1>Preparation step 1: creating X.npy and y.npy</h1>
+    <p>How the original training and test arrays became one aligned dataset of <strong>51,421 stellar spectra</strong>, with three exploratory class labels derived jointly from <strong>Teff, FeH, and logg</strong>.</p>
+  </header>
+  <div class="note">
+    <strong>Final result:</strong> <code>X.npy</code> contains 4,000 named spectral fields per row.
+    <code>y.npy</code> contains <code>Teff, FeH, logg, U, SNR, Class</code>.
+    The Class field contains integers <strong>1, 2, or 3</strong>. Training rows come first, followed by test rows.
+  </div>
+  <p><strong>Data directory:</strong><br><code>C:\Users\top\OneDrive\uOttawa\uOttawa.MIA5150_GenAI_and_LLM\Project\Data\stellar_data</code></p>
+  <p><strong>Code directory:</strong> the sibling <code>Project\Code</code> folder containing this page,
+    <a href="dataset_test.py">dataset_test.py</a>, <a href="dataset_eda.py">dataset_eda.py</a>, and <a href="label_clustering.py">label_clustering.py</a>.</p>
+  <nav aria-label="Contents"><a href="#source">Source data</a> · <a href="#named">Named arrays</a> · <a href="#separate">Separate clustering</a> · <a href="#merge">Combining</a> · <a href="#classes">Final classification</a> · <a href="#reproduce">Commands</a></nav>
+  <div class="flow" aria-label="Preparation sequence">
+    <span>Original four arrays</span><span>→ Named fields + Class=0</span><span>→ Train/test checks</span><span>→ Append train then test</span><span>→ Joint clustering</span><span>→ Save Class=1,2,3</span>
+  </div>
+
+  <section id="source">
+    <h2>1. Inspect the original four arrays</h2>
+    <p>The data folder already existed and contained the following files. X holds the spectra; y holds the associated parameters. A row in X corresponds to the same row in y.</p>
+    <div class="scroll"><table><thead><tr><th>Original filename</th><th>Rows</th><th>Columns</th></tr></thead><tbody>
+      <tr><td><code>X_raw_resampled_filtered_train.npy</code></td><td>16,409</td><td>4,000</td></tr>
+      <tr><td><code>X_raw_resampled_filtered_test.npy</code></td><td>35,012</td><td>4,000</td></tr>
+      <tr><td><code>y_raw_loaded_filtered_train.npy</code></td><td>16,409</td><td>5</td></tr>
+      <tr><td><code>y_raw_loaded_filtered_test.npy</code></td><td>35,012</td><td>5</td></tr>
+    </tbody></table></div>
+    <p>The original numerical arrays use float32 values. The initial analysis selected only the first three y columns; it did not delete the other two columns from the source files. X/y row counts and the spectral widths were checked.</p>
+    <p>NPY was retained for efficient numerical storage, exact dtype preservation, and memory-mapped access to the large spectra arrays. CSV was used for human-readable statistical reports.</p>
+
+    <h2>2. Examine the three label components</h2>
+    <p>Each star is represented by the combined vector <code>[Teff, FeH, logg]</code>. Summarizing its components separately was a diagnostic step, not three separate classifications.</p>
+    <table><thead><tr><th>Parameter</th><th>Train mean ± sample SD</th><th>Test mean ± sample SD</th><th>Finding</th></tr></thead><tbody>
+      <tr><td>Teff (K)</td><td>5779.60 ± 670.83</td><td>5572.81 ± 835.97</td><td>Lower center and broader spread in test</td></tr>
+      <tr><td>FeH (dex)</td><td>−0.9414 ± 0.6160</td><td>−0.9325 ± 0.6494</td><td>Similar center and spread</td></tr>
+      <tr><td>logg (dex)</td><td>4.0089 ± 0.4769</td><td>3.9231 ± 0.6516</td><td>Broader spread and stronger lower tail in test</td></tr>
+    </tbody></table>
+    <p>No NaN or infinite values were found in these three columns. Every three-column tuple was unique within its original split: 16,409 train tuples and 35,012 test tuples. Therefore exact tuple identity would produce one label per row; clustering was used to create broader groups.</p>
+    <p>Detailed minimums, maximums, percentiles, and comparisons: <a href="dataset_reports/label_summary.csv">label_summary.csv</a> and <a href="dataset_reports/label_comparison.csv">label_comparison.csv</a>.</p>
+  </section>
+
+  <section id="named">
+    <h2>3. Create named arrays and an empty Class field</h2>
+    <p><code>dataset_test.py --export-named</code> created structured NPY arrays. Their column names are dtype fields, not a text header row inserted among observations.</p>
+    <table><thead><tr><th>New file</th><th>Named fields, in order</th></tr></thead><tbody>
+      <tr><td><code>X_train.npy</code>, <code>X_test.npy</code></td><td><code>W0, W1, …, W3999</code></td></tr>
+      <tr><td><code>y_train.npy</code>, <code>y_test.npy</code></td><td><code>Teff, FeH, logg, U, SNR, Class</code></td></tr>
+    </tbody></table>
+    <p>The five original y fields retain their values and order. <code>Class</code> was added as an int32 field filled with zeros. The meanings used for the first three fields are effective temperature, metallicity, and surface gravity. <code>U</code> is a retained field with no confirmed interpretation in this preparation; <code>SNR</code> is retained but neither is used for clustering.</p>
+    <p>The test spectra file was initially exported as <code>X_star_test.npy</code> because of the requested filename. It was subsequently renamed to <code>X_test.npy</code>, and the exporter was corrected. The temporary name <code>X_start_test.npy</code> in the correction request referred to that same naming mistake.</p>
+    <p>Export verification compared all saved original values and confirmed the new Class fields were zero. The raw source files were preserved.</p>
+    <h3>Structured arrays versus working matrices</h3>
+    <p>A structured file loads with shape <code>(number_of_rows,)</code> and named fields. Its numerical working matrix has shape <code>(number_of_rows, number_of_fields)</code>. The EDA loader converts selected fields into a matrix. It initially selected five y fields, then was updated to retain all six, including Class. This was a change to selection in memory, not the loss or re-creation of Class in the saved files.</p>
+  </section>
+
+  <section id="separate">
+    <h2>4. Cluster train and test separately</h2>
+    <p>K-means used the three components together after standardization. Scaling prevents the much larger numerical values of Teff from dominating Euclidean distances. Neither U, SNR, nor an existing Class value contributed to the clustering.</p>
+    <p>For each split, StandardScaler and K-means were fitted independently. Candidate cluster counts 2–10 were compared using silhouette scores on a fixed random sample of up to 3,000 rows. K-means used <code>n_init=10</code> and <code>random_state=42</code>. Three clusters had the highest sampled score in both splits:</p>
+    <table><thead><tr><th>Split</th><th>k=2</th><th>k=3</th><th>Interpretation</th></tr></thead><tbody>
+      <tr><td>Train</td><td>0.3902</td><td>0.3962</td><td>Small advantage for three</td></tr>
+      <tr><td>Test</td><td>0.4138</td><td>0.4308</td><td>Three preferred among tested candidates</td></tr>
+    </tbody></table>
+    <p>Cluster IDs from independent fits are arbitrary. Independently fitted centers were matched using minimum total distance in training-standardized units. A separate comparison used one training-fitted scaler and model on both splits so their class boundaries were identical.</p>
+    <table><thead><tr><th>Shared-rule group (old ID)</th><th>Train count</th><th>Test count</th></tr></thead><tbody>
+      <tr><td>0</td><td>1,216</td><td>4,946</td></tr><tr><td>1</td><td>9,345</td><td>21,059</td></tr><tr><td>2</td><td>5,848</td><td>9,007</td></tr>
+    </tbody></table>
+    <p>The shared rule agreed with matched independent test assignments for 96.75% of test rows (adjusted Rand index 0.9067). Nevertheless, class proportions differed: chi-square 819.9388, p ≈ 8.97 × 10<sup>−179</sup>, Cramér’s V = 0.1263. Within the shared classes, all nine feature-distribution KS comparisons rejected equality after Holm correction at 0.05. These were exploratory, data-dependent checks assuming independent observations; significance alone does not measure practical importance.</p>
+    <div class="note caution"><strong>Decision:</strong> the splits show broadly corresponding groups, but statistical equivalence was not established. They were combined at the user's request for pooled exploratory analysis, not because the differences disappeared.</div>
+    <p>The shared-rule classification produced separate <code>y_train_classified.npy</code> and <code>y_test_classified.npy</code> copies in the report directory. Those copies were <strong>not</strong> the inputs to the subsequent merge. The named files in the data directory still contained Class=0 at that point.</p>
+    <p><a href="dataset_reports/class_comparison/conclusion.txt">Earlier comparison conclusion</a> · <a href="dataset_reports/class_comparison/within_class_tests.csv">Within-class tests</a>. The earlier report's “No combined dataset created” statement describes that stage only; combination happened next.</p>
+  </section>
+
+  <section id="merge">
+    <h2>5. Append test rows after training rows</h2>
+    <p><code>dataset_eda.py --combine</code> concatenated the named source files without shuffling, dropping rows, normalizing spectra, or changing values:</p>
+    <pre><code>X.npy = append rows of X_test.npy after X_train.npy
+y.npy = append rows of y_test.npy after y_train.npy</code></pre>
+    <table><thead><tr><th>Final file</th><th>Rows</th><th>Fields</th><th>Zero-based provenance</th></tr></thead><tbody>
+      <tr><td>X.npy</td><td>51,421</td><td>4,000</td><td>Train 0–16,408; test 16,409–51,420</td></tr>
+      <tr><td>y.npy</td><td>51,421</td><td>6</td><td>Train 0–16,408; test 16,409–51,420</td></tr>
+    </tbody></table>
+    <p>The code checked compatible field names/types and X/y row counts before writing. Chunked byte comparisons verified the concatenated values, including Class. Identical append order preserved the relationship <code>X[i] ↔ y[i]</code>. No separate split field was added; original provenance is recoverable from the boundary above.</p>
+  </section>
+
+  <section id="classes">
+    <h2>6. Re-evaluate the number of classes on pooled y.npy</h2>
+    <p>The combined analysis fitted a new StandardScaler and new K-means models to all 51,421 three-component vectors. It did not simply concatenate the earlier class assignments.</p>
+    <table><thead><tr><th>k</th><th>Sampled silhouette</th></tr></thead><tbody>
+      <tr><td>2</td><td>0.3945</td></tr><tr><td><strong>3</strong></td><td><strong>0.4005</strong></td></tr>
+      <tr><td>4</td><td>0.3114</td></tr><tr><td>5</td><td>0.3029</td></tr><tr><td>6</td><td>0.2878</td></tr>
+      <tr><td>7</td><td>0.2986</td></tr><tr><td>8</td><td>0.3027</td></tr><tr><td>9</td><td>0.3020</td></tr><tr><td>10</td><td>0.2820</td></tr>
+    </tbody></table>
+    <p>All rows were used to fit each model; the random sample was only for scoring. Additional scoring samples with seeds 7, 21, and 99 gave:</p>
+    <table><thead><tr><th>k</th><th>Seed 7</th><th>Seed 21</th><th>Seed 99</th></tr></thead><tbody>
+      <tr><td>2</td><td>0.3978</td><td>0.3953</td><td>0.3949</td></tr>
+      <tr><td>3</td><td>0.4067</td><td>0.4092</td><td>0.4111</td></tr>
+      <tr><td>4</td><td>0.3032</td><td>0.3065</td><td>0.3167</td></tr>
+    </tbody></table>
+    <p>Three led on all these samples. Re-fitting the three-cluster model with alternative initialization seeds produced adjusted Rand indices of approximately 0.9982, 0.9997, and 0.9969 relative to the primary fit, indicating highly consistent assignments.</p>
+    <div class="note"><strong>Recommendation: three exploratory classes.</strong> The advantage over two is modest, and silhouette around 0.40 indicates overlapping groups. This is not proof of exactly three physical stellar classes. Silhouette does not evaluate a one-cluster solution. Additional scoring samples assess ranking sensitivity, not a formal confidence interval.</div>
+    <figure><img src="dataset_reports/class_comparison/combined/combined_cluster_selection.png" alt="Inertia and silhouette scores for the combined dataset; three clusters has the highest evaluated silhouette."><figcaption>Combined-data cluster-count diagnostics.</figcaption></figure>
+    <figure><img src="dataset_reports/class_comparison/combined/combined_clusters.png" alt="Three pairwise projections of the jointly clustered Teff, FeH, and logg vectors."><figcaption>The historical plot uses column 0=Teff, column 1=FeH, column 2=logg, and group IDs 0–2. These became saved Class labels 1–3 respectively.</figcaption></figure>
+
+    <h2>7. Write labels 1, 2, and 3 into y.npy</h2>
+    <p><code>dataset_eda.py --assign-classes</code> fitted StandardScaler and K-means again with the same three features, seed 42, and ten initializations. It sorted the centers by increasing mean Teff, mapped their arbitrary internal IDs to 1, 2, and 3, and replaced only the Class field in <code>y.npy</code>.</p>
+    <table><thead><tr><th>Saved Class</th><th>Rows</th><th>Share</th><th>Mean Teff (K)</th><th>Mean FeH (dex)</th><th>Mean logg (dex)</th></tr></thead><tbody>
+      <tr><td>1</td><td>5,529</td><td>10.75%</td><td>5253.37</td><td>−1.3901</td><td>2.5787</td></tr>
+      <tr><td>2</td><td>31,085</td><td>60.45%</td><td>5308.45</td><td>−0.5944</td><td>4.2319</td></tr>
+      <tr><td>3</td><td>14,807</td><td>28.80%</td><td>6476.24</td><td>−1.4812</td><td>3.8718</td></tr>
+    </tbody></table>
+    <p>These are algorithmic groups in three-dimensional parameter space, not temperature thresholds or independently classified columns. The Class labels are nominal identifiers; their ordering does not imply a ranking of stars.</p>
+    <p>The update was written to a temporary file and checked before replacing y.npy. Verification preserved its shape, dtype, all five original fields, and row order, and checked the saved class assignments. X.npy was not modified. The earlier report files still use zero-based group IDs; the final y.npy uses one-based labels.</p>
+  </section>
+
+  <section id="reproduce">
+    <h2>8. Commands and reading the final files</h2>
+    <p>The logical sequence below assumes the four raw input files are available and the named/combined outputs do not already exist. Export and combine deliberately refuse to overwrite existing output files. The Class assignment command updates the Class field of an existing y.npy.</p>
+    <pre><code>py dataset_test.py
+py dataset_test.py --export-named
+py dataset_eda.py
+py dataset_eda.py --classify
+py dataset_eda.py --combine
+py dataset_eda.py --cluster-combined
+py dataset_eda.py --assign-classes</code></pre>
+    <p>The optional <code>--add-class</code> command was run to verify the named y files; it found their Class fields already present and zero. Separate clustering was also explored earlier with <code>dataset_test.py --cluster</code>. Core loading uses NumPy; clustering and statistical comparisons require scikit-learn and SciPy; plots use Matplotlib. The saved reports are the record of the executed results; future library changes can affect numerical reproduction.</p>
+    <pre><code>from pathlib import Path
+import numpy as np
+
+DATA = Path(r'C:\Users\top\OneDrive\uOttawa\uOttawa.MIA5150_GenAI_and_LLM\Project\Data\stellar_data')
+X = np.load(DATA / 'X.npy', mmap_mode='r', max_header_size=200_000)
+y = np.load(DATA / 'y.npy', allow_pickle=False)
+
+print(len(X), len(y))          # 51421, 51421
+print(len(X.dtype.names))      # 4000
+print(y.dtype.names)           # ('Teff', 'FeH', 'logg', 'U', 'SNR', 'Class')
+print(np.unique(y['Class'], return_counts=True))
+print(y[:30])</code></pre>
+    <p>The larger header limit is needed for the 4,000 X field names. <code>W0</code> through <code>W3999</code> are bin identifiers; this preparation did not establish physical wavelength values for them.</p>
+    <h3>Interpretation boundary for future modeling</h3>
+    <p>The final scaler and clustering were fitted on pooled train and test labels. Thus the final classes are suitable for this pooled exploratory analysis, but are not independently validated ground-truth stellar categories. If an untouched test evaluation is needed later, define its separation and fit all learned preprocessing and class definitions on the appropriate training data. Combining the files does not resolve their observed distribution differences.</p>
+    <p class="meta">This page records completed preparation, not an instruction to rerun or overwrite data. Tables are rounded for readability. Linked reports and images are relative to this Code directory; keep the dataset_reports folder alongside the page to retain those links.</p>
+  </section>
+</main></body>
+</html>

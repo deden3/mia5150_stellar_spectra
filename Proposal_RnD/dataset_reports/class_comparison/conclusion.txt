@@ -1,0 +1,11 @@
+Best silhouette count (2..10): {'train': 3, 'test': 3}
+Test independent/shared agreement: 96.75%; ARI=0.9067
+Shared-class counts [0, 1, 2]: train=[1216 9345 5848], test=[ 4946 21059  9007]
+Class proportion chi-square=819.9388, p=8.96515e-179, Cramers V=0.1263
+Within-class KS comparisons rejecting equality after Holm correction: 9/9
+Three-group comparisons are exploratory; k=1 is not evaluated by silhouette.
+Classified copies use the same training-fitted scaler and boundaries in both splits.
+Matching centers or accepting a null hypothesis does not establish equivalence.
+Data-dependent tests are exploratory and assume independent rows.
+Combining files does not remove distribution shifts. Preserve split provenance;
+do not merge a held-out evaluation set into model training. No combined dataset created.

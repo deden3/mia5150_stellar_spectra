@@ -1,0 +1,8 @@
+train: selected k=3 among k=2..10; silhouette=0.3962.
+Random-initialization stability (ARI): [0.9969040944718955, 0.9992121979923242, 0.9884593794421146]
+Finite rows: 16409; excluded rows: 0.
+Method: independent standardization; KMeans with 10 initializations; silhouette on a fixed random sample of at most 3000 rows.
+Cluster count is an exploratory partition, not a proven number of natural classes.
+Silhouette does not evaluate k=1; a continuous population can still be partitioned.
+Cluster IDs are local to each split and are not matched physical classes.
+Test clustering is exploratory; for predictive evaluation fit the scaler and clustering model only on train, then apply them to test.
