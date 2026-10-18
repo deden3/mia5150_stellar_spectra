@@ -1,0 +1,89 @@
+{
+  "autoencoder_checkpoint": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\transformer_runs\\tfr_aenc_20261017_183814_062427\\best_autoencoder.pt",
+  "autoencoder_sha256": "36cf14ee23e8c063671e8d8653edd90e1bbec2539419722f8cf668f3e741fca7",
+  "autoencoder_best_epoch": 76,
+  "model_config": {
+    "input_dim": 4000,
+    "d_model": 128,
+    "latent_dim": 128,
+    "n_heads": 4,
+    "n_layers": 4,
+    "dim_feedforward": 512,
+    "dropout": 0.1,
+    "use_fixed_positioning": false
+  },
+  "encoder_state_sha256": "0157eed577e56fea89ad0d37e8435e47399d02f75395f9f6664a978f3b98e936",
+  "head_dimensions": [
+    128,
+    64,
+    32,
+    3
+  ],
+  "head_activation": "GELU",
+  "head_type": "nonlinear_mlp",
+  "seed": 42,
+  "epochs": 100,
+  "patience": 10,
+  "encoding_batch_size": 32,
+  "head_batch_size": 256,
+  "learning_rate": 0.001,
+  "weight_decay": 0.0001,
+  "device": "cuda",
+  "torch_version": "2.14.1+cu130",
+  "smoke_test": false,
+  "target_names": [
+    "Teff",
+    "FeH",
+    "logg"
+  ],
+  "y_mean": [
+    5634.8206977120535,
+    -0.9365944650172922,
+    3.951697388385449
+  ],
+  "y_scale": [
+    791.6120724816418,
+    0.6381242207299361,
+    0.603267960479843
+  ],
+  "data_paths": {
+    "spectra": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\Data\\stellar_data\\X_mlp.npy",
+    "targets": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\Data\\stellar_data\\y_mlp.npy",
+    "splits": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\Data\\stellar_data\\mlp_splits.npz",
+    "scalers": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\Data\\stellar_data\\mlp_scalers.npz"
+  },
+  "data_provenance": {
+    "spectra_path": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\Data\\stellar_data\\X_mlp.npy",
+    "spectra_shape": [
+      51421,
+      4000
+    ],
+    "spectra_dtype": "float32",
+    "spectra_size": 822736128,
+    "spectra_mtime_ns": 1791896498597419100,
+    "split_sha256": "d391b2b6a0c8f27ef2140aa88c1c0c0993e31ea08ec98eb1b7a778ee5a98bd05"
+  },
+  "mlp_run": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\runs\\mlp_20261017_155835_434951",
+  "latent_precision": "FP32 storage; CUDA FP16 encoding",
+  "split_counts": {
+    "train": 35000,
+    "validation": 5000,
+    "test": 11421
+  },
+  "timing": {
+    "train_validation_feature_seconds": 58.63552589999745,
+    "fit_wall_seconds": 49.076023900008295,
+    "train_seconds": 48.653347100131214,
+    "validation_seconds": 0.0650857001892291,
+    "epochs_completed": 65,
+    "test_feature_seconds": 16.292085199966095,
+    "test_evaluation_and_report_seconds": 20.66128940001363,
+    "feature_extraction_seconds": 74.92761109996354,
+    "run_wall_seconds": 130.0493306000135
+  },
+  "best_epoch": 55,
+  "best_validation_standardized_MSE": 0.1430889920005829,
+  "test_standardized_MSE": 0.14289823364392118,
+  "encoder_unchanged": true,
+  "mlp_predictions_sha256": "c449e6c5249458b4199f74275fb8adefe219c714fc078d561135faa58fe908a8"
+}

@@ -12,6 +12,7 @@ dependencies = [
     "jupyter>=1.1.1",
     "matplotlib>=3.11.2",
     "numpy>=2.5.3",
+    "scikit-learn>=1.9.1",
     "tensorboard>=2.21.0",
     "torch>=2.14.1",
     "torchaudio>=2.11.0",

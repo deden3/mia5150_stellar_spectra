@@ -274,7 +274,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_data_arguments(parser)
     parser.add_argument('--checkpoint', type=Path,
-                        default=RUNS / 'stellar_autoencoder' / 'best_autoencoder.pt')
+                        default=RUNS / 'tfr_aenc_20261017_183814_062427' / 'best_autoencoder.pt')
     parser.add_argument('--output', type=Path, default=RUNS / 'stellar_representation',
                         help='Output directory; add a numbered suffix if it contains results.')
     parser.add_argument('--random-seed', type=int,

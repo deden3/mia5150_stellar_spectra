@@ -1,4 +1,4 @@
-"""Train one linear regression layer on a frozen self-supervised spectrum encoder.
+"""Train a nonlinear MLP regression head on a frozen self-supervised spectrum encoder.
 
 Example: python train_stellar_regression_head.py --epochs 100
 Frozen features are computed once per split; the encoder never receives gradients.
@@ -7,7 +7,9 @@ Frozen features are computed once per split; the encoder never receives gradient
 import argparse
 import hashlib
 import json
+from datetime import datetime
 from pathlib import Path
+from time import perf_counter
 
 import matplotlib
 
@@ -33,6 +35,17 @@ from train_spectrum_autoencoder import (
 HEAD_BATCH_SIZE = 256
 
 
+def make_regression_head():
+    """Map cached 128-dimensional representations to three standardized targets."""
+    return nn.Sequential(
+        nn.Linear(128, 64),
+        nn.GELU(),
+        nn.Linear(64, 32),
+        nn.GELU(),
+        nn.Linear(32, 3),
+    )
+
+
 def encoder_digest(encoder):
     # Fingerprint parameter names and values before and after head training.
     # This checks the in-memory encoder in addition to the source checkpoint file.
@@ -44,35 +57,38 @@ def encoder_digest(encoder):
 
 
 def find_mlp_run(data, requested_run):
-    """Require the original baseline split, even when checking a smoke subset."""
+    """Select the newest timestamped baseline, then require matching splits."""
 
-    # Prefer an explicitly chosen run; otherwise search newest names first.
-    # At this point inspect split IDs only, leaving test predictions unopened.
-    candidates = [requested_run] if requested_run else sorted(
-        (ROOT.parent / 'runs').glob('mlp_*'), reverse=True,
-    )
-    for run in candidates:
-        split_path = run / 'split_ids.npz'
-        if not split_path.is_file() or not (run / 'test_predictions.npz').is_file():
-            continue
+    # Timestamped names determine recency; never fall back to an older run.
+    if requested_run is None:
+        candidates = sorted(run for run in (ROOT.parent / 'runs').glob('mlp_*')
+                            if run.is_dir())
+        if not candidates:
+            raise FileNotFoundError(f'No MLP run directories in {ROOT.parent / "runs"}.')
+        run = candidates[-1]
+    else:
+        run = requested_run
 
-        # Match all three original partitions, rather than selecting a baseline
-        # from its reported score or assuming equal row counts mean equal splits.
-        digest = hashlib.sha256()
-        with np.load(split_path, allow_pickle=False) as saved:
-            if not {'train', 'validation', 'test'}.issubset(saved.files):
-                continue
-            for name in ['train', 'validation', 'test']:
-                digest.update(name.encode())
-                digest.update(saved[name].astype('<i8').tobytes())
-        if digest.hexdigest() == data['provenance']['split_sha256']:
-            return run.resolve()
-    raise FileNotFoundError('No MLP run with matching splits and saved test predictions. '
-                            'Provide --mlp-run pointing to the correct baseline run.')
+    # Inspect split IDs only; test predictions remain unopened until final evaluation.
+    for name in ['split_ids.npz', 'test_predictions.npz']:
+        if not (run / name).is_file():
+            raise FileNotFoundError(f'Selected MLP run is missing {name}: {run}')
+
+    digest = hashlib.sha256()
+    with np.load(run / 'split_ids.npz', allow_pickle=False) as saved:
+        if not {'train', 'validation', 'test'}.issubset(saved.files):
+            raise ValueError(f'MLP split IDs need train, validation, and test: {run}')
+        for name in ['train', 'validation', 'test']:
+            digest.update(name.encode())
+            digest.update(saved[name].astype('<i8').tobytes())
+    if digest.hexdigest() != data['provenance']['split_sha256']:
+        raise ValueError(f'Selected MLP run has different dataset splits: {run}')
+    print('MLP baseline:', run.resolve(), flush=True)
+    return run.resolve()
 
 
-def mlp_baseline_rows(run, row_ids, actual):
-    """Recompute baseline metrics on exactly the evaluated rows, including smoke rows."""
+def mlp_baseline_rows(run, row_ids, actual, return_predictions=False):
+    """Recompute baseline metrics on exactly the evaluated test rows."""
 
     # Compare existing predictions without retraining the MLP or changing its files.
     with np.load(run / 'test_predictions.npz', allow_pickle=False) as saved:
@@ -83,7 +99,7 @@ def mlp_baseline_rows(run, row_ids, actual):
         if len(np.unique(saved_ids)) != len(saved_ids):
             raise ValueError('MLP prediction row IDs are duplicated.')
 
-        # Align by original row ID so saved ordering and smoke subsets cannot
+        # Align by original row ID so differences in saved ordering cannot
         # accidentally pair one star's prediction with another star's targets.
         positions = {int(row_id): index for index, row_id in enumerate(saved_ids)}
         if any(int(row_id) not in positions for row_id in row_ids):
@@ -95,7 +111,8 @@ def mlp_baseline_rows(run, row_ids, actual):
     # Identical IDs are insufficient if the prepared labels have since changed.
     if not np.allclose(actual, baseline_actual, rtol=1e-7, atol=1e-6):
         raise ValueError('MLP saved test targets do not match the current prepared labels.')
-    return regression_rows(actual, predicted, 'MLP_baseline')
+    rows = regression_rows(actual, predicted, 'MLP_baseline')
+    return (rows, predicted) if return_predictions else rows
 
 
 def head_loader(features, targets, batch_size, seed, shuffle):
@@ -113,7 +130,7 @@ def evaluate_head(head, features, targets, device):
     with torch.inference_mode():
         predicted = head(torch.from_numpy(features).to(device)).cpu().numpy()
     if not np.isfinite(predicted).all():
-        raise ValueError('The linear head produced nonfinite predictions.')
+        raise ValueError('The MLP head produced nonfinite predictions.')
     loss = float(np.mean((predicted.astype(np.float64) - targets) ** 2))
     if not np.isfinite(loss):
         raise ValueError('Nonfinite regression-head evaluation loss; check target scaling.')
@@ -121,7 +138,7 @@ def evaluate_head(head, features, targets, device):
 
 
 def train_head_epoch(head, loader, optimizer, device):
-    # Backpropagation passes only through the linear head; its inputs are cached
+    # Backpropagation passes only through the MLP head; its inputs are cached
     # NumPy features with no connection to the encoder's computation graph.
     head.train()
     loss_sum, n_rows = 0.0, 0
@@ -162,7 +179,87 @@ def plot_predictions(actual, predicted, rows, path):
     plt.close(fig)
 
 
+def save_error_comparison(actual, predicted, baseline, row_ids, rows, output,
+                          writer=None, step=0):
+    """Save aligned test predictions, residuals, and physical-unit errors."""
+    predictions = [predicted, baseline]
+    methods = ['Frozen Transformer + MLP head', 'MLP baseline']
+    fig, axes = plt.subplots(2, 3, figsize=(16, 9), constrained_layout=True)
+    for j, (target, unit) in enumerate(zip(TARGETS, UNITS)):
+        lower = min(actual[:, j].min(), predicted[:, j].min(), baseline[:, j].min())
+        upper = max(actual[:, j].max(), predicted[:, j].max(), baseline[:, j].max())
+        for i, values in enumerate(predictions):
+            ax = axes[i, j]
+            metrics = rows[i * 3 + j]
+            ax.scatter(actual[:, j], values[:, j], s=4, alpha=0.25)
+            ax.plot([lower, upper], [lower, upper], 'k--', lw=1)
+            ax.set(xlim=(lower, upper), ylim=(lower, upper),
+                   xlabel=f'Actual {target} ({unit})', ylabel=f'Predicted {target} ({unit})',
+                   title=f'{methods[i]}\nMAE={metrics["MAE"]:.3f} {unit}, R²={metrics["R2"]:.3f}')
+    fig.savefig(output / 'prediction_comparison.png', dpi=160)
+    if writer is not None:
+        writer.add_figure('comparison/predictions', fig, global_step=step, close=False)
+    plt.close(fig)
+
+    fig, axes = plt.subplots(2, 3, figsize=(16, 8), constrained_layout=True)
+    error_rows = []
+    for j, (target, unit) in enumerate(zip(TARGETS, UNITS)):
+        errors = [values[:, j] - actual[:, j] for values in predictions]
+        bins = np.histogram_bin_edges(np.concatenate(errors), bins=60)
+        for method, error in zip(methods, errors):
+            axes[0, j].scatter(actual[:, j], error, s=4, alpha=0.2, label=method)
+            axes[1, j].hist(error, bins=bins, histtype='step', label=method)
+        axes[0, j].axhline(0, color='black', ls='--', lw=1)
+        axes[0, j].set(xlabel=f'Actual {target} ({unit})',
+                       ylabel=f'Predicted − actual ({unit})', title=target)
+        axes[1, j].set(xlabel=f'Predicted − actual ({unit})', ylabel='Test spectra')
+        axes[0, j].legend()
+        axes[1, j].legend()
+        for method, values, error in zip(methods, predictions, errors):
+            for index, row_id in enumerate(row_ids):
+                error_rows.append({
+                    'row_id': int(row_id), 'method': method, 'target': target, 'unit': unit,
+                    'actual': float(actual[index, j]), 'predicted': float(values[index, j]),
+                    'error': float(error[index]), 'absolute_error': float(abs(error[index])),
+                })
+    fig.savefig(output / 'residual_comparison.png', dpi=160)
+    if writer is not None:
+        writer.add_figure('comparison/residuals', fig, global_step=step, close=False)
+    plt.close(fig)
+    save_csv(output / 'test_errors.csv', error_rows)
+
+    comparison = []
+    for transformer_row, mlp_row in zip(rows[:3], rows[3:]):
+        comparison.append({
+            'target': transformer_row['target'], 'unit': transformer_row['unit'],
+            'transformer_MAE': transformer_row['MAE'], 'MLP_MAE': mlp_row['MAE'],
+            'transformer_RMSE': transformer_row['RMSE'], 'MLP_RMSE': mlp_row['RMSE'],
+            'transformer_R2': transformer_row['R2'], 'MLP_R2': mlp_row['R2'],
+            'MAE_improvement_percent': (
+                100 * (mlp_row['MAE'] - transformer_row['MAE']) / mlp_row['MAE']
+                if mlp_row['MAE'] > 0 else float('nan')
+            ),
+        })
+    save_csv(output / 'test_comparison.csv', comparison)
+    if writer is not None:
+        table = ['| Target | Transformer MAE | MLP MAE | Transformer R² | MLP R² |',
+                 '| --- | ---: | ---: | ---: | ---: |']
+        for row in comparison:
+            table.append(
+                f'| {row["target"]} ({row["unit"]}) | {row["transformer_MAE"]:.4f} | '
+                f'{row["MLP_MAE"]:.4f} | {row["transformer_R2"]:.4f} | {row["MLP_R2"]:.4f} |'
+            )
+            for metric in ['MAE', 'RMSE', 'R2']:
+                writer.add_scalar(f'comparison/{row["target"]}/{metric}/Transformer',
+                                  row[f'transformer_{metric}'], step)
+                writer.add_scalar(f'comparison/{row["target"]}/{metric}/MLP',
+                                  row[f'MLP_{metric}'], step)
+        writer.add_text('comparison/test_metrics', '\n'.join(table), step)
+        writer.flush()
+
+
 def train(args):
+    run_started = perf_counter()
     # 1. Restore the exact pretrained encoder and disable both dropout and
     # parameter gradients. Neither the encoder nor the decoder enters the optimizer.
     seed_everything(args.seed)
@@ -186,7 +283,8 @@ def train(args):
         'autoencoder_checkpoint': str(args.checkpoint.resolve()),
         'autoencoder_sha256': checkpoint_hash, 'autoencoder_best_epoch': source_checkpoint['epoch'],
         'model_config': source_checkpoint['model_config'],
-        'encoder_state_sha256': initial_encoder_hash, 'head_dimensions': [128, 3],
+        'encoder_state_sha256': initial_encoder_hash, 'head_dimensions': [128, 64, 32, 3],
+        'head_activation': 'GELU', 'head_type': 'nonlinear_mlp',
         'seed': args.seed, 'epochs': args.epochs, 'patience': args.patience,
         'encoding_batch_size': args.batch_size, 'head_batch_size': args.head_batch_size,
         'learning_rate': args.learning_rate, 'weight_decay': args.weight_decay,
@@ -203,6 +301,7 @@ def train(args):
     # evaluation mode with no random dropout, so repeated encoding each epoch
     # would add computation without contributing new training information.
     features, scaled_targets = {}, {}
+    feature_started = perf_counter()
     for split in ['train', 'validation']:
         loader = make_spectrum_loader(data, split, args.batch_size, device, args.seed)
         features[split] = extract_latents(encoder, loader, device)
@@ -213,31 +312,43 @@ def train(args):
         if not np.isfinite(scaled_targets[split]).all():
             raise ValueError(f'Nonfinite standardized targets in {split}; check saved scaling.')
         print(f'Frozen {split} embeddings: {features[split].shape}', flush=True)
+    config['timing'] = {'train_validation_feature_seconds': perf_counter() - feature_started}
 
-    # 3. Fit exactly one affine mapping. Hidden layers would test a different
-    # question than how much information is linearly accessible in the embeddings.
-    head = nn.Linear(128, 3).to(device)
+    # 3. Fit a nonlinear head on cached features; the final target layer is linear.
+    head = make_regression_head().to(device)
     optimizer = torch.optim.AdamW(head.parameters(), lr=args.learning_rate,
                                  weight_decay=args.weight_decay)
     train_loader = head_loader(features['train'], scaled_targets['train'],
                                args.head_batch_size, args.seed, True)
     best_loss, waiting, history = float('inf'), 0, []
     head_path = output / 'best_regression_head.pt'
+    print(f'TensorBoard: tensorboard --logdir "{RUNS}"', flush=True)
+    fit_started = perf_counter()
 
     # 4. Update the head on training rows and select its checkpoint on validation.
     with SummaryWriter(str(output / 'tensorboard')) as writer:
         writer.add_text('configuration', json.dumps(config, indent=2))
         for epoch in range(1, args.epochs + 1):
+            train_started = perf_counter()
             train_loss = train_head_epoch(head, train_loader, optimizer, device)
+            train_seconds = perf_counter() - train_started
+            validation_started = perf_counter()
             validation_loss, _ = evaluate_head(
                 head, features['validation'], scaled_targets['validation'], device,
             )
+            validation_seconds = perf_counter() - validation_started
 
             # Persist each completed epoch and expose the same losses in TensorBoard.
-            history.append({'epoch': epoch, 'train_MSE': train_loss, 'validation_MSE': validation_loss})
+            history.append({
+                'epoch': epoch, 'train_MSE': train_loss, 'validation_MSE': validation_loss,
+                'train_seconds': train_seconds, 'validation_seconds': validation_seconds,
+            })
             save_csv(output / 'training_history.csv', history)
             writer.add_scalar('loss/train_standardized_MSE', train_loss, epoch)
             writer.add_scalar('loss/validation_standardized_MSE', validation_loss, epoch)
+            writer.add_scalar('progress/epoch', epoch, epoch)
+            writer.add_scalar('timing/train_seconds', train_seconds, epoch)
+            writer.add_scalar('timing/validation_seconds', validation_seconds, epoch)
             print(f'Epoch {epoch:3}: train MSE={train_loss:.6g}, '
                   f'validation MSE={validation_loss:.6g}', flush=True)
 
@@ -265,27 +376,49 @@ def train(args):
                 print('Early stopping: validation loss has stopped improving.', flush=True)
                 break
 
+        config['timing']['fit_wall_seconds'] = perf_counter() - fit_started
+        config['timing']['train_seconds'] = sum(row['train_seconds'] for row in history)
+        config['timing']['validation_seconds'] = sum(row['validation_seconds'] for row in history)
+        config['timing']['epochs_completed'] = len(history)
+
         # 5. Restore the validation-selected head before the first test encoding.
         # Test labels and errors have not influenced training or early stopping.
         best = torch.load(head_path, map_location=device, weights_only=True)
         head.load_state_dict(best['head_state'], strict=True)
+        test_started = perf_counter()
         test_loader = make_spectrum_loader(data, 'test', args.batch_size, device, args.seed)
+        feature_started = perf_counter()
         test_features = extract_latents(encoder, test_loader, device)
+        config['timing']['test_feature_seconds'] = perf_counter() - feature_started
         actual = target_values(data, 'test')
         standardized_actual = (actual - data['mean']) / data['scale']
         test_loss, standardized_predicted = evaluate_head(head, test_features, standardized_actual, device)
 
         # Undo target scaling before MAE/RMSE/R2 and compare against MLP predictions
-        # on exactly the same rows. Smoke comparisons therefore use smoke rows too.
+        # on exactly the same rows.
         predicted = standardized_predicted.astype(np.float64) * data['scale'] + data['mean']
-        rows = regression_rows(actual, predicted, 'frozen_transformer_linear_head')
-        rows += mlp_baseline_rows(mlp_run, data['splits']['test'], actual)
+        rows = regression_rows(actual, predicted, 'frozen_transformer_mlp_head')
+        baseline_rows, baseline_predicted = mlp_baseline_rows(
+            mlp_run, data['splits']['test'], actual, return_predictions=True,
+        )
+        rows += baseline_rows
 
         # Save paired values and IDs for later analysis without rerunning inference.
         save_csv(output / 'test_metrics.csv', rows)
         np.savez(output / 'test_predictions.npz', row_ids=data['splits']['test'],
-                 actual=actual, predicted=predicted, standardized_predicted=standardized_predicted)
+                 actual=actual, predicted=predicted, standardized_predicted=standardized_predicted,
+                 mlp_predicted=baseline_predicted)
         plot_predictions(actual, predicted, rows, output / 'prediction_scatter.png')
+        save_error_comparison(actual, predicted, baseline_predicted,
+                              data['splits']['test'], rows, output,
+                              writer=writer, step=best['epoch'])
+        config['timing']['test_evaluation_and_report_seconds'] = perf_counter() - test_started
+
+        print('\nTarget  Transformer MAE  MLP MAE  Transformer R2  MLP R2', flush=True)
+        for transformer_row, mlp_row in zip(rows[:3], rows[3:]):
+            print(f'{transformer_row["target"]:<6}  {transformer_row["MAE"]:>15.4f}  '
+                  f'{mlp_row["MAE"]:>7.4f}  {transformer_row["R2"]:>14.4f}  '
+                  f'{mlp_row["R2"]:>6.4f}', flush=True)
 
         # Final test metrics are logged once, attached to the selected epoch.
         writer.add_scalar('loss/test_standardized_MSE', test_loss, best['epoch'])
@@ -310,6 +443,10 @@ def train(args):
     config['test_standardized_MSE'] = test_loss
     config['encoder_unchanged'] = True
     config['mlp_predictions_sha256'] = file_sha256(mlp_run / 'test_predictions.npz')
+    config['timing']['feature_extraction_seconds'] = (
+        config['timing']['train_validation_feature_seconds'] + config['timing']['test_feature_seconds']
+    )
+    config['timing']['run_wall_seconds'] = perf_counter() - run_started
     save_json(output / 'regression_config.json', config)
     print('Regression results saved to:', output, flush=True)
 
@@ -318,12 +455,14 @@ def main():
     # Expose separate batch sizes for expensive spectrum encoding and the small
     # cached-feature head, alongside checkpoint, baseline, and training settings.
     parser = argparse.ArgumentParser(description=__doc__)
-    add_data_arguments(parser)
+    add_data_arguments(parser, include_smoke_test=False)
     parser.add_argument('--checkpoint', type=Path,
-                        default=RUNS / 'stellar_autoencoder' / 'best_autoencoder.pt')
-    parser.add_argument('--output', type=Path, default=RUNS / 'stellar_regression',
-                        help='Output directory; add a numbered suffix if it contains results.')
-    parser.add_argument('--mlp-run', type=Path, help='Defaults to the latest matching MLP run.')
+                        default=RUNS / 'tfr_aenc_20261017_183814_062427' / 'best_autoencoder.pt')
+    parser.add_argument('--output', type=Path,
+                        help='Output directory; default: transformer_runs/tfr_rhead_TIMESTAMP. '
+                             'Add a numbered suffix if it contains results.')
+    parser.add_argument('--mlp-run', type=Path,
+                        help='Override the latest timestamped runs/mlp_* directory; splits must match.')
     parser.add_argument('--head-batch-size', type=int, default=HEAD_BATCH_SIZE)
     parser.add_argument('--epochs', type=int, default=100)
     parser.add_argument('--patience', type=int, default=10)
@@ -339,11 +478,8 @@ def main():
     if not np.isfinite(args.weight_decay) or args.weight_decay < 0:
         parser.error('Weight decay must be finite and nonnegative.')
 
-    # Keep smoke runs short and separate from full-experiment output directories.
-    if args.smoke_test:
-        args.epochs = min(args.epochs, 2)
-        if args.output == RUNS / 'stellar_regression':
-            args.output = RUNS / 'smoke' / 'stellar_regression'
+    if args.output is None:
+        args.output = RUNS / datetime.now().strftime('tfr_rhead_%Y%m%d_%H%M%S_%f')
 
     # If encoding runs out of GPU memory, reduce its batch size while preserving
     # the pretrained architecture and the head being evaluated.

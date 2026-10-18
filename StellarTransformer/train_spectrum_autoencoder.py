@@ -219,7 +219,7 @@ def autocast_context(device):
     return torch.autocast('cuda', dtype=torch.float16) if device.type == 'cuda' else nullcontext()
 
 
-def add_data_arguments(parser):
+def add_data_arguments(parser, include_smoke_test=True):
     # Keep data selection, encoding batch size, and sampling options consistent
     # across stages; individual file paths can override the shared data folder.
     parser.add_argument('--data-dir', type=Path, default=DATA)
@@ -230,8 +230,11 @@ def add_data_arguments(parser):
     parser.add_argument('--device', choices=['cuda', 'cpu'], default='cuda')
     parser.add_argument('--batch-size', type=int, default=BATCH_SIZE, help='Spectrum encoding batch size.')
     parser.add_argument('--seed', type=int, default=SEED)
-    parser.add_argument('--smoke-test', action='store_true',
-                        help='Use 8/4/4 saved rows; results are functional checks only.')
+    if include_smoke_test:
+        parser.add_argument('--smoke-test', action='store_true',
+                            help='Use 8/4/4 saved rows; results are functional checks only.')
+    else:
+        parser.set_defaults(smoke_test=False)
 
 
 def load_prepared_data(args, include_targets=False):
