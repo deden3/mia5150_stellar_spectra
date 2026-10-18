@@ -10,6 +10,7 @@ import hashlib
 import json
 import random
 from contextlib import nullcontext
+from datetime import datetime
 from pathlib import Path
 from time import perf_counter
 
@@ -29,10 +30,11 @@ from torch.utils.tensorboard import SummaryWriter
 # Configuration shared by all three stages. Prepared spectra need no rescaling.
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT.parent / 'Data' / 'stellar_data'
-RUNS = ROOT / 'runs'
+RUNS = ROOT.parent / 'transformer_runs'
 TARGETS = ['Teff', 'FeH', 'logg']
 UNITS = ['K', 'dex', 'dex']
 SEED = 42
+BATCH_SIZE = 32
 MODEL_CONFIG = {
     'input_dim': 4000,
     'd_model': 128,
@@ -41,6 +43,7 @@ MODEL_CONFIG = {
     'n_layers': 4,
     'dim_feedforward': 512,
     'dropout': 0.1,
+    'use_fixed_positioning': False,
 }
 
 
@@ -96,14 +99,23 @@ class SpectrumEncoder(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.input_dim = config['input_dim']
+        self.use_fixed_positioning = config.get('use_fixed_positioning', False)
 
         # Each scalar flux becomes a vector. CLS is a learned summary token;
-        # learned positions distinguish identical fluxes at different wavelengths.
+        # positions distinguish identical fluxes at different wavelengths.
         self.flux_embedding = nn.Linear(1, config['d_model'])
         self.cls_token = nn.Parameter(torch.empty(1, 1, config['d_model']))
-        self.position_embedding = nn.Parameter(
-            torch.empty(1, self.input_dim + 1, config['d_model'])
-        )
+        if self.use_fixed_positioning:
+            # CLS is zero; spectral coordinates are 1/4001 through 4000/4001.
+            positions = torch.arange(self.input_dim + 1, dtype=torch.float32)
+            self.register_buffer(
+                'fixed_positions', (positions / (self.input_dim + 1)).reshape(1, -1, 1)
+            )
+            self.position_projection = nn.Linear(1, config['d_model'], bias=False)
+        else:
+            self.position_embedding = nn.Parameter(
+                torch.empty(1, self.input_dim + 1, config['d_model'])
+            )
 
         # Each block has its own parameters. The final normalization sets the
         # scale of the summary representation passed to downstream models.
@@ -116,7 +128,8 @@ class SpectrumEncoder(nn.Module):
 
         # Small random values give CLS and positions a trainable starting point.
         nn.init.normal_(self.cls_token, std=0.02)
-        nn.init.normal_(self.position_embedding, std=0.02)
+        if not self.use_fixed_positioning:
+            nn.init.normal_(self.position_embedding, std=0.02)
 
     def forward(self, spectra):
         # A row must contain the complete, consistently ordered spectrum.
@@ -126,7 +139,9 @@ class SpectrumEncoder(nn.Module):
         # (B, 4000) -> (B, 4000, 128); prepending CLS creates 4001 tokens.
         tokens = self.flux_embedding(spectra.unsqueeze(-1))
         cls = self.cls_token.expand(len(spectra), -1, -1)
-        tokens = torch.cat((cls, tokens), dim=1) + self.position_embedding
+        positions = (self.position_projection(self.fixed_positions)
+                     if self.use_fixed_positioning else self.position_embedding)
+        tokens = torch.cat((cls, tokens), dim=1) + positions
 
         # CLS gathers information through attention; only its final vector is
         # retained, so the decoder must reconstruct from a 128-value bottleneck.
@@ -213,7 +228,7 @@ def add_data_arguments(parser):
     parser.add_argument('--splits', type=Path, help='Override mlp_splits.npz path.')
     parser.add_argument('--scalers', type=Path, help='Override mlp_scalers.npz path.')
     parser.add_argument('--device', choices=['cuda', 'cpu'], default='cuda')
-    parser.add_argument('--batch-size', type=int, default=4, help='Spectrum encoding batch size.')
+    parser.add_argument('--batch-size', type=int, default=BATCH_SIZE, help='Spectrum encoding batch size.')
     parser.add_argument('--seed', type=int, default=SEED)
     parser.add_argument('--smoke-test', action='store_true',
                         help='Use 8/4/4 saved rows; results are functional checks only.')
@@ -375,6 +390,7 @@ def load_autoencoder(path, device, data, smoke_test):
 
     # Rebuild from saved architecture settings, then require every weight to match.
     # eval() disables dropout; callers separately decide whether to freeze gradients.
+    checkpoint['model_config'].setdefault('use_fixed_positioning', False)
     model = SpectrumAutoencoder(checkpoint['model_config'])
     model.load_state_dict(checkpoint['model_state'], strict=True)
     model.to(device).eval()
@@ -476,7 +492,8 @@ def plot_reconstructions(model, data, split, device, path):
 
 
 # Stage 1: train on flux only and select the best validation checkpoint.
-def train_epoch(model, loader, optimizer, scaler, device, log_every=250):
+def train_epoch(model, loader, optimizer, scaler, device, log_every=250,
+                writer=None, epoch=1):
     model.train()
     loss_sum, n_rows, successful_steps = 0.0, 0, 0
     started = perf_counter()
@@ -509,6 +526,14 @@ def train_epoch(model, loader, optimizer, scaler, device, log_every=250):
         if batch_index % log_every == 0 or batch_index == len(loader):
             elapsed = perf_counter() - started
             remaining = elapsed * (len(loader) - batch_index) / batch_index
+            if writer is not None:
+                global_step = (epoch - 1) * len(loader) + batch_index
+                writer.add_scalar('reconstruction/batch_MSE', loss.item(), global_step)
+                writer.add_scalar('reconstruction/running_train_MSE', loss_sum / n_rows,
+                                  global_step)
+                writer.add_scalar('progress/epoch', epoch - 1 + batch_index / len(loader),
+                                  global_step)
+                writer.flush()
             print(f'  Training batch {batch_index}/{len(loader)}: '
                   f'running MSE={loss_sum / n_rows:.6g}, '
                   f'elapsed={elapsed / 60:.2f} min, remaining~{remaining / 60:.2f} min', flush=True)
@@ -533,7 +558,13 @@ def train(args):
 
     # 2. Initialize the agreed architecture and optimizer. Model weights stay
     # FP32; GradScaler is active only for CUDA mixed-precision training.
-    model_config = {**MODEL_CONFIG, 'dropout': args.dropout}
+    model_config = {
+        **MODEL_CONFIG, 'dropout': args.dropout,
+        'use_fixed_positioning': args.use_fixed_positioning,
+    }
+    positioning = ('fixed normalized coordinates with trainable projection'
+                   if args.use_fixed_positioning else 'learned absolute embeddings')
+    print('Positioning:', positioning, flush=True)
     model = SpectrumAutoencoder(model_config).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate,
                                  weight_decay=args.weight_decay)
@@ -542,6 +573,7 @@ def train(args):
     # Save the choices needed to interpret and reproduce this particular run.
     config = {
         'model': model_config, 'seed': args.seed, 'epochs': args.epochs,
+        'positioning': positioning,
         'batch_size': args.batch_size, 'learning_rate': args.learning_rate,
         'log_every': args.log_every,
         'weight_decay': args.weight_decay, 'patience': args.patience,
@@ -557,6 +589,8 @@ def train(args):
     save_json(output / 'config.json', config)
     best_loss, waiting, history = float('inf'), 0, []
     checkpoint_path = output / 'best_autoencoder.pt'
+    print(f'TensorBoard: tensorboard --logdir "{RUNS}"', flush=True)
+    print('TensorBoard events:', output / 'tensorboard', flush=True)
 
     # Time the complete fit separately from final evaluation and plotting.
     # Each loss.item() synchronizes its batch, so pending CUDA work is included.
@@ -572,7 +606,7 @@ def train(args):
             print(f'Starting epoch {epoch}/{args.epochs}', flush=True)
             epoch_started = perf_counter()
             train_loss, steps = train_epoch(model, train_loader, optimizer, scaler,
-                                           device, args.log_every)
+                                           device, args.log_every, writer=writer, epoch=epoch)
             train_seconds = perf_counter() - epoch_started
             validation_started = perf_counter()
             validation = reconstruction_metrics(model, validation_loader, device)
@@ -696,13 +730,17 @@ def main():
     # dimensions remain fixed while the listed training parameters are adjustable.
     parser = argparse.ArgumentParser(description=__doc__)
     add_data_arguments(parser)
-    parser.add_argument('--output', type=Path, default=RUNS / 'stellar_autoencoder',
-                        help='Output directory; add a numbered suffix if it contains results.')
+    parser.add_argument('--output', type=Path,
+                        help='Output directory; default: transformer_runs/tfr_aenc_YYYYMMDD_HHMMSS_microseconds. '
+                             'Add a numbered suffix if the directory contains results.')
     parser.add_argument('--epochs', type=int, default=100)
     parser.add_argument('--patience', type=int, default=10)
     parser.add_argument('--learning-rate', type=float, default=1e-4)
     parser.add_argument('--weight-decay', type=float, default=1e-4)
     parser.add_argument('--dropout', type=float, default=0.1)
+    parser.add_argument('--use-fixed-positioning', action='store_true',
+                        help='Use fixed normalized coordinates with a trainable linear projection '
+                             'instead of learned positional embeddings.')
     parser.add_argument('--log-every', type=int, default=250,
                         help='Report training progress every this many batches.')
     args = parser.parse_args()
@@ -718,8 +756,9 @@ def main():
     # Keep functional checks short and place default smoke artifacts separately.
     if args.smoke_test:
         args.epochs = min(args.epochs, 2)
-        if args.output == RUNS / 'stellar_autoencoder':
-            args.output = RUNS / 'smoke' / 'stellar_autoencoder'
+    if args.output is None:
+        run_root = RUNS / 'smoke' if args.smoke_test else RUNS
+        args.output = run_root / datetime.now().strftime('tfr_aenc_%Y%m%d_%H%M%S_%f')
 
     # Reduce the encoding batch size on memory failure rather than changing the model.
     try:
