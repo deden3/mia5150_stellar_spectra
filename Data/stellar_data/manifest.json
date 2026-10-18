@@ -1,0 +1,30 @@
+{
+  "X.npy": {
+    "bytes": 822806976,
+    "sha256": "c7b738bbdc2ec7d86730dab14c6382a730bc052542e994a40ab71849b537043c"
+  },
+  "X_mlp.npy": {
+    "bytes": 822736128,
+    "sha256": "e430c823b9acfa7afda4d8f3be66f2ab636012f3e85bb1945dd9dbd431ef2973"
+  },
+  "y.npy": {
+    "bytes": 1234296,
+    "sha256": "18b9ef03de7f290d14a60d31b770faf6e93e2685ed07e2f1ba0c01e1cb9373f3"
+  },
+  "y_mlp.npy": {
+    "bytes": 617180,
+    "sha256": "bb38a851d61c8d5dfb6522c64a9b82dfe9ace81e97f5a3eb4d93d00723276846"
+  },
+  "mlp_splits.npz": {
+    "bytes": 412124,
+    "sha256": "8a6b63ac8433896db3c6fe3a7bde7655876e75d9fbcfb604c2347c9cdb969ed9"
+  },
+  "mlp_scalers.npz": {
+    "bytes": 864,
+    "sha256": "83b329ae6fad8642fd66db725925fe8115a98c2922226e81cbe204b8b732aae9"
+  },
+  "mlp_preparation.json": {
+    "bytes": 505,
+    "sha256": "906d33a5d59193633e538a02baf08d3aa184b1d9dd9184f270fc5fe458546cd6"
+  }
+}

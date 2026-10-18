@@ -1,0 +1,22 @@
+{
+  "seed": 42,
+  "split_counts": {
+    "train": 35000,
+    "validation": 5000,
+    "test": 11421
+  },
+  "split_method": "two-stage Class-stratified random split",
+  "row_order": "unchanged; use mlp_splits.npz",
+  "target_names": [
+    "Teff",
+    "FeH",
+    "logg"
+  ],
+  "target_units": [
+    "K",
+    "dex",
+    "dex"
+  ],
+  "normalization": "per-spectrum median only; per-bin standardization disabled",
+  "target_storage": "actual values; target scaler saved for later training"
+}
