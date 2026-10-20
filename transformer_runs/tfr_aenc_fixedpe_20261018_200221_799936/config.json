@@ -1,0 +1,94 @@
+{
+  "model": {
+    "input_dim": 4000,
+    "d_model": 128,
+    "latent_dim": 128,
+    "n_heads": 4,
+    "n_layers": 4,
+    "dim_feedforward": 512,
+    "dropout": 0.1,
+    "use_fixed_positioning": true
+  },
+  "seed": 42,
+  "epochs": 100,
+  "positioning": "fixed normalized coordinates with trainable projection",
+  "batch_size": 32,
+  "learning_rate": 0.0001,
+  "log_every": 250,
+  "weight_decay": 0.0001,
+  "patience": 10,
+  "device": "cuda",
+  "precision": "cuda_fp16_amp",
+  "torch_version": "2.14.1+cu130",
+  "smoke_test": false,
+  "data_paths": {
+    "spectra": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\Data\\stellar_data\\X_mlp.npy",
+    "targets": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\Data\\stellar_data\\y_mlp.npy",
+    "splits": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\Data\\stellar_data\\mlp_splits.npz",
+    "scalers": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\Data\\stellar_data\\mlp_scalers.npz"
+  },
+  "data_provenance": {
+    "spectra_path": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\Data\\stellar_data\\X_mlp.npy",
+    "spectra_shape": [
+      51421,
+      4000
+    ],
+    "spectra_dtype": "float32",
+    "spectra_size": 822736128,
+    "spectra_mtime_ns": 1791896498597419100,
+    "split_sha256": "d391b2b6a0c8f27ef2140aa88c1c0c0993e31ea08ec98eb1b7a778ee5a98bd05"
+  },
+  "split_counts": {
+    "train": 35000,
+    "validation": 5000,
+    "test": 11421
+  },
+  "normalization": "prepared per-spectrum median; no additional normalization",
+  "attention": "noncausal scaled_dot_product_attention; automatic backend selection",
+  "normalization_order": "pre-norm blocks, final CLS LayerNorm",
+  "activation": "GELU",
+  "decoder_dimensions": [
+    128,
+    512,
+    1024,
+    4000
+  ],
+  "best_epoch": 44,
+  "best_validation": {
+    "MSE": 0.0040493774211412745,
+    "MAE": 0.03591814545138112,
+    "constant_MSE": 0.08054286723606353,
+    "constant_MAE": 0.20646109788279166
+  },
+  "reconstruction_plot_row_ids": [
+    6556,
+    34438,
+    23041
+  ],
+  "checkpoint_sha256": "a1d9a96d09d9ab267f307a93bbfbe2392e8056adad01e3293e894dca4e982251",
+  "test_reconstruction_plot_row_ids": [
+    24959,
+    45745,
+    44167
+  ],
+  "test_reconstruction": {
+    "MSE": 0.0041467131436271525,
+    "MAE": 0.03562814409974001,
+    "constant_MSE": 0.08059082231611871,
+    "constant_MAE": 0.20734246603923076
+  },
+  "verified_latent_shape": [
+    32,
+    128
+  ],
+  "timing": {
+    "epochs_completed": 54,
+    "train_seconds": 17900.822862400033,
+    "validation_seconds": 400.00406790012494,
+    "fit_wall_seconds": 18301.756906799972,
+    "final_test_and_plot_seconds": 17.379688500019256,
+    "run_wall_seconds": 18328.834620399983
+  },
+  "peak_cuda_allocated_GiB": 2.936739921569824,
+  "peak_cuda_reserved_GiB": 3.123046875
+}

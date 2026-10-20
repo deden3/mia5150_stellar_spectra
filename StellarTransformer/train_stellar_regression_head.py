@@ -1,7 +1,8 @@
-"""Train a nonlinear MLP regression head on a frozen self-supervised spectrum encoder.
+"""Train a nonlinear regression head with a frozen or fine-tuned spectrum encoder.
 
 Example: python train_stellar_regression_head.py --epochs 100
 Frozen features are computed once per split; the encoder never receives gradients.
+Use --fine-tune to jointly train the encoder and head directly on spectra.
 """
 
 import argparse
@@ -24,7 +25,8 @@ from torch.utils.tensorboard import SummaryWriter
 
 # Sharing Stage 1 utilities preserves the encoder, split handling, and target order.
 from train_spectrum_autoencoder import (
-    ROOT, RUNS, TARGETS, UNITS, add_data_arguments, choose_device,
+    ROOT, RUNS, TARGETS, UNITS, SpectrumDataset, SpectrumEncoder,
+    add_data_arguments, autocast_context, choose_device,
     extract_latents, file_sha256, load_autoencoder, load_prepared_data,
     make_spectrum_loader, prepare_output, regression_rows, save_csv, save_json,
     seed_everything, target_values,
@@ -36,7 +38,7 @@ HEAD_BATCH_SIZE = 256
 
 
 def make_regression_head():
-    """Map cached 128-dimensional representations to three standardized targets."""
+    """Map 128-dimensional encoder representations to standardized targets."""
     return nn.Sequential(
         nn.Linear(128, 64),
         nn.GELU(),
@@ -164,9 +166,94 @@ def train_head_epoch(head, loader, optimizer, device):
     return loss_sum / n_rows
 
 
+class RegressionSpectrumDataset(SpectrumDataset):
+    """Pair each saved spectrum row with its aligned standardized targets."""
+
+    def __init__(self, spectra, row_ids, targets):
+        super().__init__(spectra, row_ids)
+        if targets.shape != (len(row_ids), 3):
+            raise ValueError('Targets must align with spectrum row IDs.')
+        self.targets = torch.from_numpy(targets)
+
+    def __getitem__(self, index):
+        return super().__getitem__(index), self.targets[index]
+
+
+def regression_spectrum_loader(data, split, batch_size, device, seed, shuffle=False):
+    actual = target_values(data, split)
+    targets = ((actual - data['mean']) / data['scale']).astype(np.float32)
+    if not np.isfinite(targets).all():
+        raise ValueError(f'Nonfinite standardized targets in {split}.')
+    dataset = RegressionSpectrumDataset(data['X'], data['splits'][split], targets)
+    return DataLoader(
+        dataset, batch_size=batch_size, shuffle=shuffle, num_workers=0,
+        pin_memory=device.type == 'cuda', generator=torch.Generator().manual_seed(seed),
+    )
+
+
+def train_finetune_epoch(encoder, head, loader, optimizer, scaler, device, max_grad_norm):
+    encoder.train()
+    head.train()
+    parameters = list(encoder.parameters()) + list(head.parameters())
+    loss_sum, n_rows, successful_steps = 0.0, 0, 0
+    for spectra, targets in loader:
+        spectra = spectra.to(device, non_blocking=True)
+        targets = targets.to(device, non_blocking=True)
+        optimizer.zero_grad(set_to_none=True)
+        with autocast_context(device):
+            predictions = head(encoder(spectra))
+            loss = nn.functional.mse_loss(predictions.float(), targets)
+        if not torch.isfinite(loss):
+            raise ValueError('Nonfinite fine-tuning loss.')
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        nn.utils.clip_grad_norm_(parameters, max_grad_norm, error_if_nonfinite=device.type != 'cuda')
+        previous_scale = scaler.get_scale()
+        scaler.step(optimizer)
+        scaler.update()
+        successful_steps += int(scaler.get_scale() >= previous_scale)
+        loss_sum += loss.item() * len(spectra)
+        n_rows += len(spectra)
+    if successful_steps == 0:
+        raise RuntimeError('All fine-tuning optimizer steps were skipped.')
+    return loss_sum / n_rows, successful_steps
+
+
+def evaluate_finetuned(encoder, head, loader, device):
+    encoder.eval()
+    head.eval()
+    predictions = []
+    squared_error, n_values = 0.0, 0
+    with torch.inference_mode():
+        for spectra, targets in loader:
+            with autocast_context(device):
+                predicted = head(encoder(spectra.to(device, non_blocking=True)))
+            values = predicted.float().cpu()
+            if not torch.isfinite(values).all():
+                raise ValueError('Nonfinite fine-tuned predictions.')
+            squared_error += (values.double() - targets.double()).square().sum().item()
+            n_values += targets.numel()
+            predictions.append(values.numpy())
+    return squared_error / n_values, np.concatenate(predictions)
+
+
+def load_finetuned_model(path, device):
+    """Restore both components for inference without the source autoencoder file."""
+    checkpoint = torch.load(path, map_location='cpu', weights_only=True)
+    if checkpoint.get('format_version') != 1 or checkpoint.get('training_mode') != 'fine_tune':
+        raise ValueError('Unsupported fine-tuned checkpoint.')
+    if checkpoint['head_dimensions'] != [128, 64, 32, 3] or checkpoint['head_activation'] != 'GELU':
+        raise ValueError('Unsupported regression-head architecture.')
+    encoder = SpectrumEncoder(checkpoint['model_config'])
+    head = make_regression_head()
+    encoder.load_state_dict(checkpoint['encoder_state'], strict=True)
+    head.load_state_dict(checkpoint['head_state'], strict=True)
+    return encoder.to(device).eval(), head.to(device).eval(), checkpoint
+
+
 def plot_predictions(actual, predicted, rows, path):
     # Plot each target in its physical units. Perfect predictions lie on the
-    # diagonal; the displayed metrics correspond to the frozen Transformer head.
+    # diagonal; the displayed metrics correspond to the selected Transformer model.
     fig, axes = plt.subplots(1, 3, figsize=(14, 4), constrained_layout=True)
     for j, (ax, target, unit) in enumerate(zip(axes, TARGETS, UNITS)):
         ax.scatter(actual[:, j], predicted[:, j], s=4, alpha=0.3)
@@ -180,10 +267,11 @@ def plot_predictions(actual, predicted, rows, path):
 
 
 def save_error_comparison(actual, predicted, baseline, row_ids, rows, output,
-                          writer=None, step=0):
+                          writer=None, step=0, fine_tune=False):
     """Save aligned test predictions, residuals, and physical-unit errors."""
     predictions = [predicted, baseline]
-    methods = ['Frozen Transformer + MLP head', 'MLP baseline']
+    transformer_label = 'Fine-tuned Transformer' if fine_tune else 'Frozen Transformer'
+    methods = [f'{transformer_label} + MLP head', 'MLP baseline']
     fig, axes = plt.subplots(2, 3, figsize=(16, 9), constrained_layout=True)
     for j, (target, unit) in enumerate(zip(TARGETS, UNITS)):
         lower = min(actual[:, j].min(), predicted[:, j].min(), baseline[:, j].min())
@@ -260,15 +348,15 @@ def save_error_comparison(actual, predicted, baseline, row_ids, rows, output,
 
 def train(args):
     run_started = perf_counter()
-    # 1. Restore the exact pretrained encoder and disable both dropout and
-    # parameter gradients. Neither the encoder nor the decoder enters the optimizer.
+    # 1. Restore the pretrained encoder; the decoder is not used for regression.
     seed_everything(args.seed)
     device = choose_device(args.device)
     data = load_prepared_data(args, include_targets=True)
     autoencoder, source_checkpoint = load_autoencoder(args.checkpoint, device, data, args.smoke_test)
     encoder = autoencoder.encoder
+    del autoencoder
     encoder.eval()
-    encoder.requires_grad_(False)
+    encoder.requires_grad_(args.fine_tune)
 
     # Save identities for the final integrity checks and find a baseline using
     # original split IDs, without consulting test errors during training.
@@ -280,6 +368,7 @@ def train(args):
     # The head is useful only with the encoder and target scaler it was trained
     # with, so record all three together in the run configuration and checkpoint.
     config = {
+        'training_mode': 'fine_tune' if args.fine_tune else 'frozen',
         'autoencoder_checkpoint': str(args.checkpoint.resolve()),
         'autoencoder_sha256': checkpoint_hash, 'autoencoder_best_epoch': source_checkpoint['epoch'],
         'model_config': source_checkpoint['model_config'],
@@ -288,6 +377,8 @@ def train(args):
         'seed': args.seed, 'epochs': args.epochs, 'patience': args.patience,
         'encoding_batch_size': args.batch_size, 'head_batch_size': args.head_batch_size,
         'learning_rate': args.learning_rate, 'weight_decay': args.weight_decay,
+        'encoder_learning_rate': args.encoder_learning_rate,
+        'max_grad_norm': args.max_grad_norm,
         'device': str(device), 'torch_version': str(torch.__version__),
         'smoke_test': args.smoke_test, 'target_names': TARGETS,
         'y_mean': data['mean'].tolist(), 'y_scale': data['scale'].tolist(),
@@ -297,12 +388,10 @@ def train(args):
     }
     save_json(output / 'regression_config.json', config)
 
-    # 2. Cache training/validation embeddings in CPU memory. The encoder is in
-    # evaluation mode with no random dropout, so repeated encoding each epoch
-    # would add computation without contributing new training information.
+    # 2. Cache features only in frozen mode; fine-tuning reads spectra each epoch.
     features, scaled_targets = {}, {}
     feature_started = perf_counter()
-    for split in ['train', 'validation']:
+    for split in ([] if args.fine_tune else ['train', 'validation']):
         loader = make_spectrum_loader(data, split, args.batch_size, device, args.seed)
         features[split] = extract_latents(encoder, loader, device)
 
@@ -312,30 +401,66 @@ def train(args):
         if not np.isfinite(scaled_targets[split]).all():
             raise ValueError(f'Nonfinite standardized targets in {split}; check saved scaling.')
         print(f'Frozen {split} embeddings: {features[split].shape}', flush=True)
-    config['timing'] = {'train_validation_feature_seconds': perf_counter() - feature_started}
+    config['timing'] = {
+        'train_validation_feature_seconds': 0.0 if args.fine_tune else perf_counter() - feature_started,
+    }
 
-    # 3. Fit a nonlinear head on cached features; the final target layer is linear.
+    # 3. Optimize the head alone or jointly with the encoder. The output is linear.
     head = make_regression_head().to(device)
-    optimizer = torch.optim.AdamW(head.parameters(), lr=args.learning_rate,
-                                 weight_decay=args.weight_decay)
-    train_loader = head_loader(features['train'], scaled_targets['train'],
-                               args.head_batch_size, args.seed, True)
+    if args.fine_tune:
+        optimizer = torch.optim.AdamW([
+            {'params': encoder.parameters(), 'lr': args.encoder_learning_rate},
+            {'params': head.parameters(), 'lr': args.learning_rate},
+        ], weight_decay=args.weight_decay)
+        if not all(p.requires_grad for p in list(encoder.parameters()) + list(head.parameters())):
+            raise RuntimeError('Fine-tuning requires trainable encoder and head parameters.')
+        expected_groups = [list(encoder.parameters()), list(head.parameters())]
+        for group, expected in zip(optimizer.param_groups, expected_groups):
+            if {id(p) for p in group['params']} != {id(p) for p in expected}:
+                raise RuntimeError('Fine-tuning optimizer parameter groups do not match.')
+        scaler = torch.amp.GradScaler('cuda', enabled=device.type == 'cuda')
+        train_loader = regression_spectrum_loader(
+            data, 'train', args.batch_size, device, args.seed, shuffle=True,
+        )
+        validation_loader = regression_spectrum_loader(
+            data, 'validation', args.batch_size, device, args.seed,
+        )
+        config['latent_precision'] = 'online CUDA FP16 AMP; CPU FP32'
+    else:
+        optimizer = torch.optim.AdamW(head.parameters(), lr=args.learning_rate,
+                                     weight_decay=args.weight_decay)
+        train_loader = head_loader(features['train'], scaled_targets['train'],
+                                   args.head_batch_size, args.seed, True)
     best_loss, waiting, history = float('inf'), 0, []
-    head_path = output / 'best_regression_head.pt'
+    head_path = output / ('best_finetuned_model.pt' if args.fine_tune else 'best_regression_head.pt')
+    config['final_checkpoint'] = str(head_path.resolve())
+    save_json(output / 'regression_config.json', config)
     print(f'TensorBoard: tensorboard --logdir "{RUNS}"', flush=True)
     fit_started = perf_counter()
 
-    # 4. Update the head on training rows and select its checkpoint on validation.
+    # 4. Update on training rows and select the checkpoint using validation only.
     with SummaryWriter(str(output / 'tensorboard')) as writer:
         writer.add_text('configuration', json.dumps(config, indent=2))
         for epoch in range(1, args.epochs + 1):
             train_started = perf_counter()
-            train_loss = train_head_epoch(head, train_loader, optimizer, device)
+            if args.fine_tune:
+                train_loss, successful_steps = train_finetune_epoch(
+                    encoder, head, train_loader, optimizer, scaler, device, args.max_grad_norm,
+                )
+                if encoder_digest(encoder) == initial_encoder_hash:
+                    raise RuntimeError('Encoder weights did not change after fine-tuning updates.')
+            else:
+                train_loss = train_head_epoch(head, train_loader, optimizer, device)
             train_seconds = perf_counter() - train_started
             validation_started = perf_counter()
-            validation_loss, _ = evaluate_head(
-                head, features['validation'], scaled_targets['validation'], device,
-            )
+            if args.fine_tune:
+                validation_loss, validation_predicted = evaluate_finetuned(
+                    encoder, head, validation_loader, device,
+                )
+            else:
+                validation_loss, _ = evaluate_head(
+                    head, features['validation'], scaled_targets['validation'], device,
+                )
             validation_seconds = perf_counter() - validation_started
 
             # Persist each completed epoch and expose the same losses in TensorBoard.
@@ -349,14 +474,16 @@ def train(args):
             writer.add_scalar('progress/epoch', epoch, epoch)
             writer.add_scalar('timing/train_seconds', train_seconds, epoch)
             writer.add_scalar('timing/validation_seconds', validation_seconds, epoch)
+            if args.fine_tune:
+                writer.add_scalar('learning_rate/encoder', optimizer.param_groups[0]['lr'], epoch)
+                writer.add_scalar('learning_rate/head', optimizer.param_groups[1]['lr'], epoch)
             print(f'Epoch {epoch:3}: train MSE={train_loss:.6g}, '
                   f'validation MSE={validation_loss:.6g}', flush=True)
 
-            # Store head weights only, referencing the exact frozen autoencoder
-            # by path and content hash. Target scalers undo standardization later.
+            # Frozen runs reference source weights; fine-tuned runs save both components.
             if validation_loss < best_loss:
                 best_loss, waiting = validation_loss, 0
-                torch.save({
+                saved_checkpoint = {
                     'format_version': 1, 'head_state': head.state_dict(),
                     'config': config, 'epoch': epoch, 'validation_MSE': validation_loss,
                     'autoencoder_checkpoint': str(args.checkpoint.resolve()),
@@ -366,7 +493,17 @@ def train(args):
                     'target_names': TARGETS,
                     'split_ids': {name: torch.from_numpy(ids.copy())
                                   for name, ids in data['splits'].items()},
-                }, head_path)
+                }
+                if args.fine_tune:
+                    saved_checkpoint.update({
+                        'training_mode': 'fine_tune', 'encoder_state': encoder.state_dict(),
+                        'model_config': source_checkpoint['model_config'],
+                        'head_dimensions': [128, 64, 32, 3], 'head_activation': 'GELU',
+                        'source_autoencoder_checkpoint': str(args.checkpoint.resolve()),
+                        'source_autoencoder_sha256': checkpoint_hash,
+                        'validation_predictions': torch.from_numpy(validation_predicted.copy()),
+                    })
+                torch.save(saved_checkpoint, head_path)
             else:
                 waiting += 1
             writer.flush()
@@ -383,21 +520,38 @@ def train(args):
 
         # 5. Restore the validation-selected head before the first test encoding.
         # Test labels and errors have not influenced training or early stopping.
-        best = torch.load(head_path, map_location=device, weights_only=True)
-        head.load_state_dict(best['head_state'], strict=True)
+        if args.fine_tune:
+            # Release final-epoch GPU weights before rebuilding the selected model.
+            del optimizer, encoder, head
+            encoder, head, best = load_finetuned_model(head_path, device)
+            _, restored_validation = evaluate_finetuned(encoder, head, validation_loader, device)
+            np.testing.assert_allclose(
+                restored_validation, best['validation_predictions'].numpy(), rtol=1e-4, atol=1e-5,
+            )
+            config['validation_reload_verified'] = True
+        else:
+            best = torch.load(head_path, map_location=device, weights_only=True)
+            head.load_state_dict(best['head_state'], strict=True)
         test_started = perf_counter()
-        test_loader = make_spectrum_loader(data, 'test', args.batch_size, device, args.seed)
-        feature_started = perf_counter()
-        test_features = extract_latents(encoder, test_loader, device)
-        config['timing']['test_feature_seconds'] = perf_counter() - feature_started
-        actual = target_values(data, 'test')
-        standardized_actual = (actual - data['mean']) / data['scale']
-        test_loss, standardized_predicted = evaluate_head(head, test_features, standardized_actual, device)
+        if args.fine_tune:
+            test_loader = regression_spectrum_loader(data, 'test', args.batch_size, device, args.seed)
+            test_loss, standardized_predicted = evaluate_finetuned(encoder, head, test_loader, device)
+            config['timing']['test_feature_seconds'] = 0.0
+            actual = target_values(data, 'test')
+        else:
+            test_loader = make_spectrum_loader(data, 'test', args.batch_size, device, args.seed)
+            feature_started = perf_counter()
+            test_features = extract_latents(encoder, test_loader, device)
+            config['timing']['test_feature_seconds'] = perf_counter() - feature_started
+            actual = target_values(data, 'test')
+            standardized_actual = (actual - data['mean']) / data['scale']
+            test_loss, standardized_predicted = evaluate_head(head, test_features, standardized_actual, device)
 
         # Undo target scaling before MAE/RMSE/R2 and compare against MLP predictions
         # on exactly the same rows.
         predicted = standardized_predicted.astype(np.float64) * data['scale'] + data['mean']
-        rows = regression_rows(actual, predicted, 'frozen_transformer_mlp_head')
+        method = 'finetuned_transformer_mlp_head' if args.fine_tune else 'frozen_transformer_mlp_head'
+        rows = regression_rows(actual, predicted, method)
         baseline_rows, baseline_predicted = mlp_baseline_rows(
             mlp_run, data['splits']['test'], actual, return_predictions=True,
         )
@@ -411,7 +565,7 @@ def train(args):
         plot_predictions(actual, predicted, rows, output / 'prediction_scatter.png')
         save_error_comparison(actual, predicted, baseline_predicted,
                               data['splits']['test'], rows, output,
-                              writer=writer, step=best['epoch'])
+                              writer=writer, step=best['epoch'], fine_tune=args.fine_tune)
         config['timing']['test_evaluation_and_report_seconds'] = perf_counter() - test_started
 
         print('\nTarget  Transformer MAE  MLP MAE  Transformer R2  MLP R2', flush=True)
@@ -429,19 +583,24 @@ def train(args):
                 writer.add_scalar(f'test/{row["method"]}/{row["target"]}/{metric}',
                                   row[metric], best['epoch'])
 
-    # 6. Confirm the frozen-encoder contract: evaluation mode, no gradients,
-    # unchanged parameter values, and an unchanged source checkpoint on disk.
-    if encoder.training or any(parameter.requires_grad or parameter.grad is not None
-                               for parameter in encoder.parameters()):
-        raise RuntimeError('Encoder did not remain frozen in evaluation mode.')
-    if encoder_digest(encoder) != initial_encoder_hash or file_sha256(args.checkpoint) != checkpoint_hash:
-        raise RuntimeError('Frozen encoder weights or source checkpoint changed.')
+    # 6. Verify encoder changes match the mode and the source file is unchanged.
+    encoder_unchanged = encoder_digest(encoder) == initial_encoder_hash
+    if not args.fine_tune:
+        if encoder.training or any(parameter.requires_grad or parameter.grad is not None
+                                   for parameter in encoder.parameters()):
+            raise RuntimeError('Encoder did not remain frozen in evaluation mode.')
+        if not encoder_unchanged:
+            raise RuntimeError('Frozen encoder weights changed.')
+    elif encoder_unchanged:
+        raise RuntimeError('Fine-tuned encoder weights did not change.')
+    if file_sha256(args.checkpoint) != checkpoint_hash:
+        raise RuntimeError('Source autoencoder checkpoint changed.')
 
     # Complete the report with selection results and the exact baseline artifact.
     config['best_epoch'] = best['epoch']
     config['best_validation_standardized_MSE'] = best['validation_MSE']
     config['test_standardized_MSE'] = test_loss
-    config['encoder_unchanged'] = True
+    config['encoder_unchanged'] = encoder_unchanged
     config['mlp_predictions_sha256'] = file_sha256(mlp_run / 'test_predictions.npz')
     config['timing']['feature_extraction_seconds'] = (
         config['timing']['train_validation_feature_seconds'] + config['timing']['test_feature_seconds']
@@ -467,6 +626,11 @@ def main():
     parser.add_argument('--epochs', type=int, default=100)
     parser.add_argument('--patience', type=int, default=10)
     parser.add_argument('--learning-rate', type=float, default=1e-3)
+    parser.add_argument('--fine-tune', action='store_true',
+                        help='Fine-tune the pretrained Transformer encoder and regression head together.')
+    parser.add_argument('--encoder-learning-rate', type=float, default=1e-5,
+                        help='Learning rate for pretrained encoder during fine-tuning.')
+    parser.add_argument('--max-grad-norm', type=float, default=1.0)
     parser.add_argument('--weight-decay', type=float, default=1e-4)
     args = parser.parse_args()
 
@@ -475,11 +639,16 @@ def main():
         parser.error('Batch sizes, epochs, and patience must be positive.')
     if not np.isfinite(args.learning_rate) or args.learning_rate <= 0:
         parser.error('Learning rate must be finite and positive.')
+    if not np.isfinite(args.encoder_learning_rate) or args.encoder_learning_rate <= 0:
+        parser.error('Encoder learning rate must be finite and positive.')
+    if not np.isfinite(args.max_grad_norm) or args.max_grad_norm <= 0:
+        parser.error('Maximum gradient norm must be finite and positive.')
     if not np.isfinite(args.weight_decay) or args.weight_decay < 0:
         parser.error('Weight decay must be finite and nonnegative.')
 
     if args.output is None:
-        args.output = RUNS / datetime.now().strftime('tfr_rhead_%Y%m%d_%H%M%S_%f')
+        prefix = 'tfr_ftune' if args.fine_tune else 'tfr_rhead'
+        args.output = RUNS / datetime.now().strftime(f'{prefix}_%Y%m%d_%H%M%S_%f')
 
     # If encoding runs out of GPU memory, reduce its batch size while preserving
     # the pretrained architecture and the head being evaluated.
