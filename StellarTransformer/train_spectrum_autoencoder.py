@@ -94,10 +94,14 @@ class EncoderBlock(nn.Module):
 
 
 class SpectrumEncoder(nn.Module):
-    """Return one 128-dimensional CLS representation for each complete spectrum."""
+    """Return one d_model-dimensional CLS representation for each complete spectrum."""
 
     def __init__(self, config):
         super().__init__()
+        if (config['d_model'] <= 0 or config['n_heads'] <= 0
+                or config['d_model'] % config['n_heads'] != 0):
+            raise ValueError('d_model and n_heads must be positive, and d_model % n_heads must equal 0.')
+        self.latent_dim = config['d_model']
         self.input_dim = config['input_dim']
         self.use_fixed_positioning = config.get('use_fixed_positioning', False)
 
@@ -136,7 +140,7 @@ class SpectrumEncoder(nn.Module):
         if spectra.ndim != 2 or spectra.shape[1] != self.input_dim:
             raise ValueError(f'Expected spectra shaped (B, {self.input_dim}).')
 
-        # (B, 4000) -> (B, 4000, 128); prepending CLS creates 4001 tokens.
+        # (B, 4000) -> (B, 4000, d_model); prepending CLS creates 4001 tokens.
         tokens = self.flux_embedding(spectra.unsqueeze(-1))
         cls = self.cls_token.expand(len(spectra), -1, -1)
         positions = (self.position_projection(self.fixed_positions)
@@ -144,7 +148,7 @@ class SpectrumEncoder(nn.Module):
         tokens = torch.cat((cls, tokens), dim=1) + positions
 
         # CLS gathers information through attention; only its final vector is
-        # retained, so the decoder must reconstruct from a 128-value bottleneck.
+        # retained, so the decoder must reconstruct from a d_model-value bottleneck.
         for block in self.blocks:
             tokens = block(tokens)
         return self.output_norm(tokens[:, 0])
@@ -158,7 +162,7 @@ class SpectrumAutoencoder(nn.Module):
         # Hidden activations allow nonlinear reconstruction. The output stays
         # linear because median-normalized flux is not restricted to [0, 1].
         self.decoder = nn.Sequential(
-            nn.Linear(config['latent_dim'], 512), nn.GELU(),
+            nn.Linear(config['d_model'], 512), nn.GELU(),
             nn.Linear(512, 1024), nn.GELU(),
             nn.Linear(1024, config['input_dim']),
         )
@@ -444,8 +448,8 @@ def extract_latents(encoder, loader, device):
             with autocast_context(device):
                 latent = encoder(inputs.to(device, non_blocking=True))
             values = latent.float().cpu().numpy()
-            if values.shape != (len(inputs), 128) or not np.isfinite(values).all():
-                raise ValueError('Encoder must return finite (B, 128) features.')
+            if values.shape != (len(inputs), encoder.latent_dim) or not np.isfinite(values).all():
+                raise ValueError(f'Encoder must return finite (B, {encoder.latent_dim}) features.')
             features.append(values)
     return np.concatenate(features)
 
@@ -562,7 +566,8 @@ def train(args):
     # 2. Initialize the agreed architecture and optimizer. Model weights stay
     # FP32; GradScaler is active only for CUDA mixed-precision training.
     model_config = {
-        **MODEL_CONFIG, 'dropout': args.dropout,
+        **MODEL_CONFIG, 'd_model': args.d_model, 'latent_dim': args.d_model,
+        'n_heads': args.n_heads, 'dropout': args.dropout,
         'use_fixed_positioning': args.use_fixed_positioning,
     }
     positioning = ('fixed normalized coordinates with trainable projection'
@@ -587,7 +592,7 @@ def train(args):
         'normalization': 'prepared per-spectrum median; no additional normalization',
         'attention': 'noncausal scaled_dot_product_attention; automatic backend selection',
         'normalization_order': 'pre-norm blocks, final CLS LayerNorm',
-        'activation': 'GELU', 'decoder_dimensions': [128, 512, 1024, 4000],
+        'activation': 'GELU', 'decoder_dimensions': [model_config['d_model'], 512, 1024, 4000],
     }
     save_json(output / 'config.json', config)
     best_loss, waiting, history = float('inf'), 0, []
@@ -664,7 +669,7 @@ def train(args):
     with torch.inference_mode(), autocast_context(device):
         latent = restored.encoder(example)
         reconstructed = restored(example)
-    if latent.shape != (len(example), 128) or reconstructed.shape != example.shape:
+    if latent.shape != (len(example), model_config['d_model']) or reconstructed.shape != example.shape:
         raise RuntimeError('Reloaded checkpoint failed the architecture shape checks.')
 
     # 4. Report the restored model, including its trivial-baseline comparison,
@@ -729,17 +734,22 @@ def train(args):
 
 
 def main():
-    # Expose experiment settings without editing source; shared architecture
-    # dimensions remain fixed while the listed training parameters are adjustable.
+    # Expose embedding and latent width alongside training settings.
     parser = argparse.ArgumentParser(description=__doc__)
     add_data_arguments(parser)
     parser.add_argument('--output', type=Path,
-                        help='Output directory; default: transformer_runs/tfr_aenc_YYYYMMDD_HHMMSS_microseconds. '
+                        help='Output directory; default: transformer_runs/PREFIX_YYYYMMDD_HHMMSS_microseconds. '
                              'Add a numbered suffix if the directory contains results.')
+    parser.add_argument('--prefix', default='tfr_aenc',
+                        help='Run folder prefix (default: tfr_aenc). Ignored when --output is specified.')
     parser.add_argument('--epochs', type=int, default=100)
     parser.add_argument('--patience', type=int, default=10)
     parser.add_argument('--learning-rate', type=float, default=1e-4)
     parser.add_argument('--weight-decay', type=float, default=1e-4)
+    parser.add_argument('--d-model', type=int, default=MODEL_CONFIG['d_model'],
+                        help='Embedding and latent width; must be positive and divisible by n-heads.')
+    parser.add_argument('--n-heads', type=int, default=MODEL_CONFIG['n_heads'],
+                        help='Number of attention heads; must be positive and divide d-model (default: 4).')
     parser.add_argument('--dropout', type=float, default=0.1)
     parser.add_argument('--use-fixed-positioning', action='store_true',
                         help='Use fixed normalized coordinates with a trainable linear projection '
@@ -749,6 +759,14 @@ def main():
     args = parser.parse_args()
 
     # Reject invalid settings before opening data files or creating run outputs.
+    if not args.prefix or any(
+            not (character.isalnum() or character in '_-') for character in args.prefix):
+        parser.error('Prefix must contain only letters, numbers, underscores, or hyphens.')
+    if args.d_model <= 0 or args.n_heads <= 0:
+        parser.error('--d-model and --n-heads must both be positive integers.')
+    if args.d_model % args.n_heads != 0:
+        parser.error(f'--d-model ({args.d_model}) must be divisible by --n-heads '
+                     f'({args.n_heads}): d_model % n_heads must equal 0.')
     if min(args.epochs, args.patience, args.batch_size, args.log_every) < 1:
         parser.error('Epochs, patience, batch size, and log frequency must be positive.')
     if not np.isfinite(args.learning_rate) or args.learning_rate <= 0:
@@ -761,7 +779,7 @@ def main():
         args.epochs = min(args.epochs, 2)
     if args.output is None:
         run_root = RUNS / 'smoke' if args.smoke_test else RUNS
-        args.output = run_root / datetime.now().strftime('tfr_aenc_%Y%m%d_%H%M%S_%f')
+        args.output = run_root / f'{args.prefix}_{datetime.now().strftime("%Y%m%d_%H%M%S_%f")}'
 
     # Reduce the encoding batch size on memory failure rather than changing the model.
     try:

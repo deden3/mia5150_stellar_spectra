@@ -5,6 +5,7 @@ For smoke checkpoints, add --smoke-test and provide the smoke --checkpoint path.
 """
 
 import argparse
+from datetime import datetime
 from pathlib import Path
 
 import matplotlib
@@ -275,18 +276,26 @@ def main():
     add_data_arguments(parser)
     parser.add_argument('--checkpoint', type=Path,
                         default=RUNS / 'tfr_aenc_20261017_183814_062427' / 'best_autoencoder.pt')
-    parser.add_argument('--output', type=Path, default=RUNS / 'stellar_representation',
-                        help='Output directory; add a numbered suffix if it contains results.')
+    parser.add_argument('--output', type=Path,
+                        help='Output directory; default: transformer_runs/PREFIX_TIMESTAMP. '
+                             'Add a numbered suffix if it contains results.')
+    parser.add_argument('--prefix', default='stellar_representation',
+                        help='Run folder prefix (default: stellar_representation). '
+                             'Ignored when --output is specified.')
     parser.add_argument('--random-seed', type=int,
                         help='Defaults to the autoencoder initialization seed.')
     parser.add_argument('--alphas', type=float, nargs='+', default=ALPHAS)
     args = parser.parse_args()
 
     # Reject invalid settings before expensive encoding; isolate smoke reports.
+    if not args.prefix or any(
+            not (character.isalnum() or character in '_-') for character in args.prefix):
+        parser.error('Prefix must contain only letters, numbers, underscores, or hyphens.')
     if args.batch_size < 1 or any(not np.isfinite(alpha) or alpha <= 0 for alpha in args.alphas):
         parser.error('Batch size and all Ridge alphas must be positive and finite.')
-    if args.smoke_test and args.output == RUNS / 'stellar_representation':
-        args.output = RUNS / 'smoke' / 'stellar_representation'
+    if args.output is None:
+        run_root = RUNS / 'smoke' if args.smoke_test else RUNS
+        args.output = run_root / f'{args.prefix}_{datetime.now().strftime("%Y%m%d_%H%M%S_%f")}'
 
     # A smaller inference batch preserves the agreed model if GPU memory is tight.
     try:

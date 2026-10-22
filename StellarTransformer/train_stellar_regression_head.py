@@ -37,10 +37,10 @@ from train_spectrum_autoencoder import (
 HEAD_BATCH_SIZE = 256
 
 
-def make_regression_head():
-    """Map 128-dimensional encoder representations to standardized targets."""
+def make_regression_head(latent_dim=128):
+    """Map encoder representations to standardized targets."""
     return nn.Sequential(
-        nn.Linear(128, 64),
+        nn.Linear(latent_dim, 64),
         nn.GELU(),
         nn.Linear(64, 32),
         nn.GELU(),
@@ -56,6 +56,43 @@ def encoder_digest(encoder):
         digest.update(name.encode())
         digest.update(value.detach().cpu().contiguous().numpy().tobytes())
     return digest.hexdigest()
+
+
+def load_initial_head(path, device, data, checkpoint_hash, encoder_hash):
+    """Require a compatible frozen-head checkpoint before joint fine-tuning."""
+    checkpoint = torch.load(path, map_location='cpu', weights_only=True)
+    config = checkpoint['config']
+    if (checkpoint.get('format_version') != 1
+            or checkpoint.get('training_mode', config.get('training_mode', 'frozen')) != 'frozen'
+            or 'encoder_state' in checkpoint):
+        raise ValueError('Head initialization requires a frozen regression-head checkpoint.')
+    if (config.get('head_dimensions') != [config['model_config']['d_model'], 64, 32, 3]
+            or config.get('head_activation') != 'GELU'
+            or config.get('head_type') != 'nonlinear_mlp'):
+        raise ValueError('Head checkpoint must use the encoder width -> 64 -> 32 -> 3 GELU MLP.')
+    if (checkpoint['autoencoder_sha256'] != checkpoint_hash
+            or config['encoder_state_sha256'] != encoder_hash):
+        raise ValueError('Head checkpoint was trained with a different encoder.')
+    if config['data_provenance'] != data['provenance']:
+        raise ValueError('Head checkpoint dataset provenance differs from the current data.')
+    if checkpoint['target_names'] != TARGETS:
+        raise ValueError('Head checkpoint target order differs from the current targets.')
+    for key, values in [('y_mean', data['mean']), ('y_scale', data['scale'])]:
+        if not np.array_equal(checkpoint[key].cpu().numpy(), values):
+            raise ValueError(f'Head checkpoint {key} differs from the current target scaling.')
+    if set(checkpoint['split_ids']) != set(data['splits']):
+        raise ValueError('Head checkpoint split names differ from the current data.')
+    for name, ids in data['splits'].items():
+        if not np.array_equal(checkpoint['split_ids'][name].cpu().numpy(), ids):
+            raise ValueError(f'Head checkpoint {name} row IDs differ from the current data.')
+    head = make_regression_head(config['model_config']['d_model'])
+    head.load_state_dict(checkpoint['head_state'], strict=True)
+    print('Initial regression head:', path.resolve(), flush=True)
+    return head.to(device), {
+        'head_checkpoint': str(path.resolve()),
+        'head_checkpoint_sha256': file_sha256(path),
+        'head_checkpoint_best_epoch': checkpoint['epoch'],
+    }
 
 
 def find_mlp_run(data, requested_run):
@@ -242,10 +279,10 @@ def load_finetuned_model(path, device):
     checkpoint = torch.load(path, map_location='cpu', weights_only=True)
     if checkpoint.get('format_version') != 1 or checkpoint.get('training_mode') != 'fine_tune':
         raise ValueError('Unsupported fine-tuned checkpoint.')
-    if checkpoint['head_dimensions'] != [128, 64, 32, 3] or checkpoint['head_activation'] != 'GELU':
+    if checkpoint['head_dimensions'] != [checkpoint['model_config']['d_model'], 64, 32, 3] or checkpoint['head_activation'] != 'GELU':
         raise ValueError('Unsupported regression-head architecture.')
     encoder = SpectrumEncoder(checkpoint['model_config'])
-    head = make_regression_head()
+    head = make_regression_head(checkpoint['model_config']['d_model'])
     encoder.load_state_dict(checkpoint['encoder_state'], strict=True)
     head.load_state_dict(checkpoint['head_state'], strict=True)
     return encoder.to(device).eval(), head.to(device).eval(), checkpoint
@@ -362,17 +399,25 @@ def train(args):
     # original split IDs, without consulting test errors during training.
     initial_encoder_hash = encoder_digest(encoder)
     checkpoint_hash = file_sha256(args.checkpoint)
+    head_metadata = {}
+    if args.fine_tune:
+        if args.head_checkpoint is None:
+            raise ValueError('--fine-tune requires --head-checkpoint.')
+        head, head_metadata = load_initial_head(
+            args.head_checkpoint, device, data, checkpoint_hash, initial_encoder_hash,
+        )
     mlp_run = find_mlp_run(data, args.mlp_run)
     output = prepare_output(args.output)
 
     # The head is useful only with the encoder and target scaler it was trained
     # with, so record all three together in the run configuration and checkpoint.
     config = {
+        **head_metadata,
         'training_mode': 'fine_tune' if args.fine_tune else 'frozen',
         'autoencoder_checkpoint': str(args.checkpoint.resolve()),
         'autoencoder_sha256': checkpoint_hash, 'autoencoder_best_epoch': source_checkpoint['epoch'],
         'model_config': source_checkpoint['model_config'],
-        'encoder_state_sha256': initial_encoder_hash, 'head_dimensions': [128, 64, 32, 3],
+        'encoder_state_sha256': initial_encoder_hash, 'head_dimensions': [encoder.latent_dim, 64, 32, 3],
         'head_activation': 'GELU', 'head_type': 'nonlinear_mlp',
         'seed': args.seed, 'epochs': args.epochs, 'patience': args.patience,
         'encoding_batch_size': args.batch_size, 'head_batch_size': args.head_batch_size,
@@ -406,7 +451,6 @@ def train(args):
     }
 
     # 3. Optimize the head alone or jointly with the encoder. The output is linear.
-    head = make_regression_head().to(device)
     if args.fine_tune:
         optimizer = torch.optim.AdamW([
             {'params': encoder.parameters(), 'lr': args.encoder_learning_rate},
@@ -427,6 +471,7 @@ def train(args):
         )
         config['latent_precision'] = 'online CUDA FP16 AMP; CPU FP32'
     else:
+        head = make_regression_head(encoder.latent_dim).to(device)
         optimizer = torch.optim.AdamW(head.parameters(), lr=args.learning_rate,
                                      weight_decay=args.weight_decay)
         train_loader = head_loader(features['train'], scaled_targets['train'],
@@ -498,7 +543,7 @@ def train(args):
                     saved_checkpoint.update({
                         'training_mode': 'fine_tune', 'encoder_state': encoder.state_dict(),
                         'model_config': source_checkpoint['model_config'],
-                        'head_dimensions': [128, 64, 32, 3], 'head_activation': 'GELU',
+                        'head_dimensions': [encoder.latent_dim, 64, 32, 3], 'head_activation': 'GELU',
                         'source_autoencoder_checkpoint': str(args.checkpoint.resolve()),
                         'source_autoencoder_sha256': checkpoint_hash,
                         'validation_predictions': torch.from_numpy(validation_predicted.copy()),
@@ -595,6 +640,8 @@ def train(args):
         raise RuntimeError('Fine-tuned encoder weights did not change.')
     if file_sha256(args.checkpoint) != checkpoint_hash:
         raise RuntimeError('Source autoencoder checkpoint changed.')
+    if args.fine_tune and file_sha256(args.head_checkpoint) != head_metadata['head_checkpoint_sha256']:
+        raise RuntimeError('Source regression-head checkpoint changed.')
 
     # Complete the report with selection results and the exact baseline artifact.
     config['best_epoch'] = best['epoch']
@@ -618,8 +665,11 @@ def main():
     parser.add_argument('--checkpoint', type=Path,
                         default=RUNS / 'tfr_aenc_20261017_183814_062427' / 'best_autoencoder.pt')
     parser.add_argument('--output', type=Path,
-                        help='Output directory; default: transformer_runs/tfr_rhead_TIMESTAMP. '
+                        help='Output directory; default: transformer_runs/PREFIX_TIMESTAMP. '
                              'Add a numbered suffix if it contains results.')
+    parser.add_argument('--prefix',
+                        help='Run folder prefix; defaults to tfr_ftune with --fine-tune, '
+                             'otherwise tfr_rhead. Ignored when --output is specified.')
     parser.add_argument('--mlp-run', type=Path,
                         help='Override the latest timestamped runs/mlp_* directory; splits must match.')
     parser.add_argument('--head-batch-size', type=int, default=HEAD_BATCH_SIZE)
@@ -628,11 +678,22 @@ def main():
     parser.add_argument('--learning-rate', type=float, default=1e-3)
     parser.add_argument('--fine-tune', action='store_true',
                         help='Fine-tune the pretrained Transformer encoder and regression head together.')
+    parser.add_argument('--head-checkpoint', type=Path,
+                        help='Previously trained frozen MLP head; required with --fine-tune.')
     parser.add_argument('--encoder-learning-rate', type=float, default=1e-5,
                         help='Learning rate for pretrained encoder during fine-tuning.')
     parser.add_argument('--max-grad-norm', type=float, default=1.0)
     parser.add_argument('--weight-decay', type=float, default=1e-4)
     args = parser.parse_args()
+    if args.prefix is not None and (not args.prefix or any(
+            not (character.isalnum() or character in '_-') for character in args.prefix)):
+        parser.error('Prefix must contain only letters, numbers, underscores, or hyphens.')
+    if args.fine_tune and args.head_checkpoint is None:
+        parser.error('--fine-tune requires --head-checkpoint.')
+    if args.head_checkpoint is not None and not args.fine_tune:
+        parser.error('--head-checkpoint is only supported with --fine-tune.')
+    if args.head_checkpoint is not None and not args.head_checkpoint.is_file():
+        parser.error(f'Head checkpoint does not exist: {args.head_checkpoint}')
 
     # Validate settings before encoding spectra or creating any output artifacts.
     if min(args.batch_size, args.head_batch_size, args.epochs, args.patience) < 1:
@@ -647,8 +708,8 @@ def main():
         parser.error('Weight decay must be finite and nonnegative.')
 
     if args.output is None:
-        prefix = 'tfr_ftune' if args.fine_tune else 'tfr_rhead'
-        args.output = RUNS / datetime.now().strftime(f'{prefix}_%Y%m%d_%H%M%S_%f')
+        prefix = args.prefix or ('tfr_ftune' if args.fine_tune else 'tfr_rhead')
+        args.output = RUNS / f'{prefix}_{datetime.now().strftime("%Y%m%d_%H%M%S_%f")}'
 
     # If encoding runs out of GPU memory, reduce its batch size while preserving
     # the pretrained architecture and the head being evaluated.
