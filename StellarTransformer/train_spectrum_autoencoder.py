@@ -37,6 +37,7 @@ SEED = 42
 BATCH_SIZE = 32
 MODEL_CONFIG = {
     'input_dim': 4000,
+    'patch_size': 1,
     'd_model': 128,
     'latent_dim': 128,
     'n_heads': 4,
@@ -103,22 +104,29 @@ class SpectrumEncoder(nn.Module):
             raise ValueError('d_model and n_heads must be positive, and d_model % n_heads must equal 0.')
         self.latent_dim = config['d_model']
         self.input_dim = config['input_dim']
+        self.patch_size = config.get('patch_size', 1)
+        if (not isinstance(self.patch_size, int) or self.patch_size < 1
+                or self.input_dim % self.patch_size != 0):
+            raise ValueError('patch_size must be a positive integer that divides the spectrum length '
+                             f'({self.input_dim}) exactly.')
+        self.num_patches = self.input_dim // self.patch_size
+        self.sequence_length = self.num_patches + 1
         self.use_fixed_positioning = config.get('use_fixed_positioning', False)
 
-        # Each scalar flux becomes a vector. CLS is a learned summary token;
+        # Each consecutive spectral patch becomes a vector. CLS is a learned summary token;
         # positions distinguish identical fluxes at different wavelengths.
-        self.flux_embedding = nn.Linear(1, config['d_model'])
+        self.flux_embedding = nn.Linear(self.patch_size, config['d_model'])
         self.cls_token = nn.Parameter(torch.empty(1, 1, config['d_model']))
         if self.use_fixed_positioning:
-            # CLS is zero; spectral coordinates are 1/4001 through 4000/4001.
-            positions = torch.arange(self.input_dim + 1, dtype=torch.float32)
+            # CLS is zero; spectral coordinates are i / sequence_length.
+            positions = torch.arange(self.sequence_length, dtype=torch.float32)
             self.register_buffer(
-                'fixed_positions', (positions / (self.input_dim + 1)).reshape(1, -1, 1)
+                'fixed_positions', (positions / self.sequence_length).reshape(1, -1, 1)
             )
             self.position_projection = nn.Linear(1, config['d_model'], bias=False)
         else:
             self.position_embedding = nn.Parameter(
-                torch.empty(1, self.input_dim + 1, config['d_model'])
+                torch.empty(1, self.sequence_length, config['d_model'])
             )
 
         # Each block has its own parameters. The final normalization sets the
@@ -140,8 +148,9 @@ class SpectrumEncoder(nn.Module):
         if spectra.ndim != 2 or spectra.shape[1] != self.input_dim:
             raise ValueError(f'Expected spectra shaped (B, {self.input_dim}).')
 
-        # (B, 4000) -> (B, 4000, d_model); prepending CLS creates 4001 tokens.
-        tokens = self.flux_embedding(spectra.unsqueeze(-1))
+        # Preserve spectral order; prepend CLS after projecting nonoverlapping patches.
+        patches = spectra.reshape(len(spectra), self.num_patches, self.patch_size)
+        tokens = self.flux_embedding(patches)
         cls = self.cls_token.expand(len(spectra), -1, -1)
         positions = (self.position_projection(self.fixed_positions)
                      if self.use_fixed_positioning else self.position_embedding)

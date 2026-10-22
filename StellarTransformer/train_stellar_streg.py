@@ -199,6 +199,7 @@ def train(args):
         **MODEL_CONFIG, 'd_model': args.d_model, 'latent_dim': args.d_model,
         'n_heads': args.n_heads, 'n_layers': 4, 'dim_feedforward': 4 * args.d_model,
         'dropout': args.dropout, 'use_fixed_positioning': args.use_fixed_positioning,
+        'patch_size': args.patch_size,
     }
     model = SupervisedTransformer(model_config, three_mlps=args.three_mlps).to(device)
     if not all(parameter.requires_grad for parameter in model.parameters()):
@@ -227,6 +228,8 @@ def train(args):
     config = {
         'method': method, 'initialization': 'random; joint supervised training',
         'model_config': model_config, 'training_config': settings,
+        'patch_size': args.patch_size, 'num_patches': model.encoder.num_patches,
+        'sequence_length': model.encoder.sequence_length,
         'head_dimensions': [args.d_model, 64, 32, 1 if args.three_mlps else 3],
         'head_count': 3 if args.three_mlps else 1, 'head_activation': 'GELU',
         'seed': args.seed, 'target_names': TARGETS, 'units': UNITS,
@@ -367,6 +370,8 @@ def main():
     parser.add_argument('--learning-rate', type=float, default=1e-4)
     parser.add_argument('--weight-decay', type=float, default=1e-4)
     parser.add_argument('--max-grad-norm', type=float, default=1.0)
+    parser.add_argument('--patch-size', type=int, default=1,
+                        help='Number of consecutive spectral bins per Transformer token (default: 1).')
     parser.add_argument('--d-model', type=int, default=128)
     parser.add_argument('--n-heads', type=int, default=4)
     parser.add_argument('--dropout', type=float, default=0.1)
@@ -377,6 +382,11 @@ def main():
     args = parser.parse_args()
     if args.prefix is None:
         args.prefix = 'tfr_streg_3heads' if args.three_mlps else 'tfr_streg'
+        if args.patch_size > 1:
+            args.prefix += f'_p{args.patch_size}'
+    if args.patch_size < 1 or MODEL_CONFIG['input_dim'] % args.patch_size != 0:
+        parser.error(f'Patch size must be positive and divide the spectrum length '
+                     f'({MODEL_CONFIG["input_dim"]}) exactly.')
     if args.d_model <= 0 or args.n_heads <= 0 or args.d_model % args.n_heads != 0:
         parser.error('d_model and n_heads must be positive, and d_model % n_heads must equal 0.')
     if min(args.epochs, args.patience, args.batch_size, args.log_every) < 1:
