@@ -31,15 +31,37 @@ from train_stellar_regression_head import (
 
 
 METHOD = 'supervised_transformer_regressor'
+THREE_HEAD_METHOD = 'supervised_transformer_3heads'
+
+
+class StellarRegressionHeads(nn.Module):
+    """Independent MLPs returning standardized Teff, FeH, logg in that order."""
+
+    def __init__(self, d_model):
+        super().__init__()
+
+        def make_head():
+            return nn.Sequential(
+                nn.Linear(d_model, 64), nn.GELU(),
+                nn.Linear(64, 32), nn.GELU(), nn.Linear(32, 1),
+            )
+
+        self.teff = make_head()
+        self.feh = make_head()
+        self.logg = make_head()
+
+    def forward(self, z):
+        return torch.cat([self.teff(z), self.feh(z), self.logg(z)], dim=1)
 
 
 class SupervisedTransformer(nn.Module):
-    """Jointly train a fresh encoder and one shared three-target MLP."""
+    """Jointly train a fresh encoder with shared or target-specific MLPs."""
 
-    def __init__(self, model_config):
+    def __init__(self, model_config, three_mlps=False):
         super().__init__()
         self.encoder = SpectrumEncoder(model_config)
-        self.head = make_regression_head(model_config['d_model'])
+        self.head = (StellarRegressionHeads(model_config['d_model']) if three_mlps
+                     else make_regression_head(model_config['d_model']))
 
     def forward(self, spectra):
         return self.head(self.encoder(spectra))
@@ -51,11 +73,13 @@ def load_supervised_model(path, device):
     Outputs are standardized; invert with checkpoint y_scale and y_mean.
     """
     checkpoint = torch.load(path, map_location='cpu', weights_only=True)
-    if checkpoint.get('format_version') != 1 or checkpoint.get('method') != METHOD:
+    if checkpoint.get('format_version') != 1 or checkpoint.get('method') not in (METHOD, THREE_HEAD_METHOD):
         raise ValueError('Unsupported supervised Transformer checkpoint.')
     if checkpoint['target_names'] != TARGETS:
         raise ValueError('Checkpoint target order differs from Teff, FeH, logg.')
-    model = SupervisedTransformer(checkpoint['model_config'])
+    model = SupervisedTransformer(
+        checkpoint['model_config'], three_mlps=checkpoint['method'] == THREE_HEAD_METHOD,
+    )
     model.encoder.load_state_dict(checkpoint['encoder_state'], strict=True)
     model.head.load_state_dict(checkpoint['head_state'], strict=True)
     return model.to(device).eval(), checkpoint
@@ -78,11 +102,12 @@ def logged_batches(loader, log_every):
 
 # Adapted from save_error_comparison: retain reports with an accurate scratch-training label.
 def save_supervised_comparison(actual, predicted, baseline, row_ids, rows, output,
-                          writer=None, step=0):
+                          writer=None, step=0, three_mlps=False):
     """Save aligned test predictions, residuals, and physical-unit errors."""
     predictions = [predicted, baseline]
     transformer_label = 'Supervised Transformer'
-    methods = [f'{transformer_label} + MLP head', 'MLP baseline']
+    head_label = '3 MLP heads' if three_mlps else 'MLP head'
+    methods = [f'{transformer_label} + {head_label}', 'MLP baseline']
     fig, axes = plt.subplots(2, 3, figsize=(16, 9), constrained_layout=True)
     for j, (target, unit) in enumerate(zip(TARGETS, UNITS)):
         lower = min(actual[:, j].min(), predicted[:, j].min(), baseline[:, j].min())
@@ -159,6 +184,7 @@ def save_supervised_comparison(actual, predicted, baseline, row_ids, rows, outpu
 
 def train(args):
     started = perf_counter()
+    method = THREE_HEAD_METHOD if args.three_mlps else METHOD
     seed_everything(args.seed)
     device = choose_device(args.device)
     if device.type == 'cuda':
@@ -174,11 +200,15 @@ def train(args):
         'n_heads': args.n_heads, 'n_layers': 4, 'dim_feedforward': 4 * args.d_model,
         'dropout': args.dropout, 'use_fixed_positioning': args.use_fixed_positioning,
     }
-    model = SupervisedTransformer(model_config).to(device)
+    model = SupervisedTransformer(model_config, three_mlps=args.three_mlps).to(device)
     if not all(parameter.requires_grad for parameter in model.parameters()):
         raise RuntimeError('All encoder and head parameters must be trainable.')
-    initial_encoder = encoder_digest(model.encoder)
-    initial_head = encoder_digest(model.head)
+    components = {'encoder': model.encoder}
+    if args.three_mlps:
+        components.update(dict(model.head.named_children()))
+    else:
+        components['head'] = model.head
+    initial_digests = {name: encoder_digest(component) for name, component in components.items()}
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate,
                                   weight_decay=args.weight_decay)
     scaler = torch.amp.GradScaler('cuda', enabled=device.type == 'cuda')
@@ -189,13 +219,16 @@ def train(args):
         data, 'validation', args.batch_size, device, args.seed,
     )
     output = prepare_output(args.output)
-    checkpoint_path = output / 'best_supervised_transformer.pt'
+    checkpoint_name = ('best_supervised_transformer_3heads.pt' if args.three_mlps
+                       else 'best_supervised_transformer.pt')
+    checkpoint_path = output / checkpoint_name
     settings = {key: str(value) if isinstance(value, Path) else value
                 for key, value in vars(args).items()}
     config = {
-        'method': METHOD, 'initialization': 'random; joint supervised training',
+        'method': method, 'initialization': 'random; joint supervised training',
         'model_config': model_config, 'training_config': settings,
-        'head_dimensions': [args.d_model, 64, 32, 3], 'head_activation': 'GELU',
+        'head_dimensions': [args.d_model, 64, 32, 1 if args.three_mlps else 3],
+        'head_count': 3 if args.three_mlps else 1, 'head_activation': 'GELU',
         'seed': args.seed, 'target_names': TARGETS, 'units': UNITS,
         'y_mean': data['mean'].tolist(), 'y_scale': data['scale'].tolist(),
         'data_paths': data['paths'], 'data_provenance': data['provenance'],
@@ -220,13 +253,10 @@ def train(args):
             if not np.isfinite(train_loss):
                 raise ValueError('Nonfinite training loss.')
             if epoch == 1:
-                for name, component, initial in [
-                    ('encoder', model.encoder, initial_encoder),
-                    ('head', model.head, initial_head),
-                ]:
+                for name, component in components.items():
                     if any(p.grad is None for p in component.parameters()):
                         raise RuntimeError(f'{name} parameters did not all receive gradients.')
-                    if encoder_digest(component) == initial:
+                    if encoder_digest(component) == initial_digests[name]:
                         raise RuntimeError(f'{name} weights did not update.')
                 config['joint_gradients_and_updates_verified'] = True
             validation_started = perf_counter()
@@ -254,7 +284,7 @@ def train(args):
             if validation_loss < best_loss:
                 best_loss, waiting = validation_loss, 0
                 torch.save({
-                    'format_version': 1, 'method': METHOD,
+                    'format_version': 1, 'method': method,
                     'encoder_state': model.encoder.state_dict(),
                     'head_state': model.head.state_dict(), 'model_config': model_config,
                     'config': config, 'training_config': settings, 'seed': args.seed,
@@ -275,7 +305,7 @@ def train(args):
                 break
 
         # Test rows enter evaluation only after validation-based model selection.
-        del optimizer, model
+        del optimizer, components, model
         model, best = load_supervised_model(checkpoint_path, device)
         _, restored = checked_evaluation(model, validation_loader, device)
         np.testing.assert_allclose(restored, best['validation_predictions'].numpy(), rtol=1e-4, atol=1e-5)
@@ -284,7 +314,7 @@ def train(args):
         test_loss, standardized_predicted = checked_evaluation(model, test_loader, device)
         actual = target_values(data, 'test')
         predicted = standardized_predicted.astype(np.float64) * data['scale'] + data['mean']
-        rows = regression_rows(actual, predicted, METHOD)
+        rows = regression_rows(actual, predicted, method)
         baseline_rows, baseline_predicted = mlp_baseline_rows(
             mlp_run, data['splits']['test'], actual, return_predictions=True,
         )
@@ -295,7 +325,8 @@ def train(args):
                  mlp_predicted=baseline_predicted)
         plot_predictions(actual, predicted, rows, output / 'prediction_scatter.png')
         save_supervised_comparison(actual, predicted, baseline_predicted,
-                                   data['splits']['test'], rows, output, writer, best['epoch'])
+                                   data['splits']['test'], rows, output, writer, best['epoch'],
+                                   three_mlps=args.three_mlps)
         print('\nTarget  Transformer MAE  MLP MAE  Transformer R2  MLP R2', flush=True)
         for transformer_row, mlp_row in zip(rows[:3], rows[3:]):
             print(f'{transformer_row["target"]:<6}  {transformer_row["MAE"]:>15.4f}  '
@@ -328,7 +359,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_data_arguments(parser)
     parser.add_argument('--output', type=Path)
-    parser.add_argument('--prefix', default='tfr_streg')
+    parser.add_argument('--prefix', help='Run prefix; defaults to tfr_streg or tfr_streg_3heads.')
+    parser.add_argument('--3MLPs', '--three-mlps', dest='three_mlps', action='store_true',
+                        help='Use independent Teff, FeH, logg MLPs instead of one shared MLP.')
     parser.add_argument('--epochs', type=int, default=100)
     parser.add_argument('--patience', type=int, default=10)
     parser.add_argument('--learning-rate', type=float, default=1e-4)
@@ -342,6 +375,8 @@ def main():
                         help='Print training progress every this many batches.')
     parser.add_argument('--mlp-run', type=Path)
     args = parser.parse_args()
+    if args.prefix is None:
+        args.prefix = 'tfr_streg_3heads' if args.three_mlps else 'tfr_streg'
     if args.d_model <= 0 or args.n_heads <= 0 or args.d_model % args.n_heads != 0:
         parser.error('d_model and n_heads must be positive, and d_model % n_heads must equal 0.')
     if min(args.epochs, args.patience, args.batch_size, args.log_every) < 1:
