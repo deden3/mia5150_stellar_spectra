@@ -196,7 +196,10 @@ def train(cfg: Config, data: dict | None = None, model: SpectraLLM | None = None
     run_name = cfg.run_name or time.strftime("llm_%Y%m%d_%H%M%S")
     out = Path(cfg.out_dir) / run_name
     out.mkdir(parents=True, exist_ok=True)
-    (out / "config.json").write_text(json.dumps(dataclasses.asdict(cfg), indent=2))
+    cfg_file = out / "config.json"
+    if cfg_file.exists():  # resumed/extended run: keep the original config too
+        cfg_file = out / time.strftime("config_resume_%Y%m%d_%H%M%S.json")
+    cfg_file.write_text(json.dumps(dataclasses.asdict(cfg), indent=2))
 
     if data is None:
         t0 = time.time()
@@ -214,7 +217,8 @@ def train(cfg: Config, data: dict | None = None, model: SpectraLLM | None = None
     steps_per_epoch = math.ceil(len(train_ids) / cfg.batch_size)
 
     opt = make_optimizer(model, cfg)
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, cosine_lambda(steps_per_epoch * cfg.epochs, cfg.warmup_frac))
+    sched_steps = steps_per_epoch * cfg.epochs  # length of the cosine schedule
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, cosine_lambda(sched_steps, cfg.warmup_frac))
     scaler = torch.amp.GradScaler(device.type, enabled=use_amp)
     loss_fn = nn.MSELoss()
 
@@ -223,9 +227,25 @@ def train(cfg: Config, data: dict | None = None, model: SpectraLLM | None = None
     if cfg.resume and last_ckpt.exists():
         ck = torch.load(last_ckpt, map_location=device, weights_only=False)
         model.load_state_dict(ck["trainable"], strict=False)
-        opt.load_state_dict(ck["opt"]); sched.load_state_dict(ck["sched"]); scaler.load_state_dict(ck["scaler"])
+        opt.load_state_dict(ck["opt"]); scaler.load_state_dict(ck["scaler"])
         history, best, bad, start_epoch = ck["history"], ck["best"], ck["bad"], ck["epoch"] + 1
-        print(f"resumed from epoch {ck['epoch']}")
+        if ck.get("epochs_total") == cfg.epochs:
+            # Interrupted run with the same plan: continue the same LR schedule.
+            sched_steps = ck["sched_steps"]
+            sched = torch.optim.lr_scheduler.LambdaLR(opt, cosine_lambda(sched_steps, cfg.warmup_frac))
+            sched.load_state_dict(ck["sched"])
+            print(f"resumed from epoch {ck['epoch']}")
+        elif cfg.epochs <= ck["epoch"]:
+            print(f"run already trained to epoch {ck['epoch']}; set epochs > {ck['epoch']} to train further")
+        else:
+            # Extending a finished run to more epochs: the old cosine already reached ~0,
+            # so start a new warm-up + cosine from cfg.lr over the remaining epochs.
+            for g, lr in zip(opt.param_groups, [cfg.lr, cfg.lora_lr]):
+                g["lr"] = g["initial_lr"] = lr
+            sched_steps = steps_per_epoch * max(1, cfg.epochs - ck["epoch"])
+            sched = torch.optim.lr_scheduler.LambdaLR(opt, cosine_lambda(sched_steps, cfg.warmup_frac))
+            bad = 0
+            print(f"extending run from epoch {ck['epoch']} to {cfg.epochs}: new cosine schedule from lr={cfg.lr:g}")
 
     X, Ys = data["X"], data["y_scaled"]
     train_ids_t = torch.as_tensor(train_ids, device=device)
@@ -280,7 +300,8 @@ def train(cfg: Config, data: dict | None = None, model: SpectraLLM | None = None
             bad += 1
         torch.save({"trainable": model.trainable_state_dict(), "opt": opt.state_dict(),
                     "sched": sched.state_dict(), "scaler": scaler.state_dict(), "history": history,
-                    "best": best, "bad": bad, "epoch": epoch}, last_ckpt)
+                    "best": best, "bad": bad, "epoch": epoch, "epochs_total": cfg.epochs,
+                    "sched_steps": sched_steps}, last_ckpt)
         (out / "history.json").write_text(json.dumps(history, indent=2))
         if bad >= cfg.patience:
             print(f"early stopping at epoch {epoch}")
