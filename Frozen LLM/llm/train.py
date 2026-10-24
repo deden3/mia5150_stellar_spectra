@@ -35,8 +35,8 @@ UNITS = ["K", "dex", "dex"]
 
 @dataclass
 class Config:
-    data_dir: str = "/content/data"
-    out_dir: str = "/content/runs"
+    data_dir: str | Path = "/content/data"
+    out_dir: str | Path = "/content/runs"
     model_name: str = "Qwen/Qwen2.5-1.5B-Instruct"
     n_layers: int | None = None          # e.g. 14 keeps the first 14 of 28 blocks
     patch_size: int = 80                 # 4000 / 80 = 50 patch tokens
@@ -187,7 +187,8 @@ def cosine_lambda(total_steps: int, warmup_frac: float):
 
 
 def train(cfg: Config, data: dict | None = None, model: SpectraLLM | None = None,
-          backbone_override=None) -> tuple[SpectraLLM, dict]:
+          backbone_override=None, tensorboard: bool = False) -> tuple[SpectraLLM, dict]:
+    """Train the model; optionally log metrics to out_dir/run_name/tensorboard."""
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -199,7 +200,10 @@ def train(cfg: Config, data: dict | None = None, model: SpectraLLM | None = None
     cfg_file = out / "config.json"
     if cfg_file.exists():  # resumed/extended run: keep the original config too
         cfg_file = out / time.strftime("config_resume_%Y%m%d_%H%M%S.json")
-    cfg_file.write_text(json.dumps(dataclasses.asdict(cfg), indent=2))
+    config = dataclasses.asdict(cfg)
+    for name in ('data_dir', 'out_dir'):
+        config[name] = str(config[name])
+    cfg_file.write_text(json.dumps(config, indent=2))
 
     if data is None:
         t0 = time.time()
@@ -250,65 +254,88 @@ def train(cfg: Config, data: dict | None = None, model: SpectraLLM | None = None
     X, Ys = data["X"], data["y_scaled"]
     train_ids_t = torch.as_tensor(train_ids, device=device)
     t_start = time.time()
-    for epoch in range(start_epoch, cfg.epochs + 1):
-        model.train()
-        perm = train_ids_t[torch.randperm(len(train_ids_t), device=device)]
-        t_ep, run_loss, n_seen = time.time(), 0.0, 0
-        for step in range(steps_per_epoch):
-            idx = perm[step * cfg.batch_size:(step + 1) * cfg.batch_size]
-            xb, yb, mb = X[idx], Ys[idx], None
-            if cfg.train_mask_frac > 0:
-                mb = random_bin_mask(len(idx), xb.shape[1], cfg.train_mask_frac * torch.rand(1).item(), device)
-                xb = xb.masked_fill(mb, cfg.sentinel)
-            with torch.autocast(device.type, dtype=torch.float16, enabled=use_amp):
-                pred = model(xb, mb)
-            loss = loss_fn(pred.float(), yb)
-            opt.zero_grad(set_to_none=True)
-            scaler.scale(loss).backward()
-            scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], cfg.grad_clip)
-            scaler.step(opt)
-            scaler.update()
-            sched.step()
-            run_loss += loss.item() * len(idx)
-            n_seen += len(idx)
-            if step % 100 == 0:
-                rate = n_seen / (time.time() - t_ep)
-                print(f"  ep {epoch} step {step}/{steps_per_epoch} loss {loss.item():.4f} "
-                      f"({rate:.0f} spectra/s, ETA epoch {(len(train_ids) - n_seen) / rate / 60:.1f} min)")
-            if not math.isfinite(loss.item()):
-                raise FloatingPointError("non-finite loss: try a smaller lr or n_layers, or fp32 for this model")
+    writer = None
+    if tensorboard:
+        from torch.utils.tensorboard import SummaryWriter
 
-        val_pred = predict(model, data, val_ids, cfg.eval_batch_size)
-        val_scaled = (val_pred - data["y_mean"]) / data["y_scale"]
-        val_mse = float(((val_scaled - (data["y"][val_ids] - data["y_mean"]) / data["y_scale"]) ** 2).mean())
-        met = regression_metrics(val_pred, data["y"][val_ids])
-        rec = dict(epoch=epoch, train_mse=run_loss / n_seen, val_mse=val_mse,
-                   epoch_min=(time.time() - t_ep) / 60,
-                   **{f"val_MAE_{t}": met[t]["MAE"] for t in TARGETS})
-        history.append(rec)
-        print(f"epoch {epoch}: train MSE {rec['train_mse']:.4f} | val MSE {val_mse:.4f} | "
-              + " | ".join(f"{t} {met[t]['MAE']:.4g} {u}" for t, u in zip(TARGETS, UNITS))
-              + f" | {rec['epoch_min']:.1f} min")
+        writer = SummaryWriter(
+            log_dir=str(out / 'tensorboard'),
+        )
+        print(f'TensorBoard logs: {out / "tensorboard"}')
 
-        if val_mse < best:
-            best, bad = val_mse, 0
-            torch.save({"trainable": model.trainable_state_dict(), "config": dataclasses.asdict(cfg),
-                        "y_mean": data["y_mean"], "y_scale": data["y_scale"], "epoch": epoch},
-                       out / "best.pt")
-        else:
-            bad += 1
-        torch.save({"trainable": model.trainable_state_dict(), "opt": opt.state_dict(),
-                    "sched": sched.state_dict(), "scaler": scaler.state_dict(), "history": history,
-                    "best": best, "bad": bad, "epoch": epoch, "epochs_total": cfg.epochs,
-                    "sched_steps": sched_steps}, last_ckpt)
-        (out / "history.json").write_text(json.dumps(history, indent=2))
-        if bad >= cfg.patience:
-            print(f"early stopping at epoch {epoch}")
-            break
-        if cfg.max_minutes and (time.time() - t_start) / 60 > cfg.max_minutes:
-            print("time budget reached; rerun with resume=True to continue")
-            break
+    try:
+        for epoch in range(start_epoch, cfg.epochs + 1):
+            model.train()
+            perm = train_ids_t[torch.randperm(len(train_ids_t), device=device)]
+            t_ep, run_loss, n_seen = time.time(), 0.0, 0
+            for step in range(steps_per_epoch):
+                idx = perm[step * cfg.batch_size:(step + 1) * cfg.batch_size]
+                xb, yb, mb = X[idx], Ys[idx], None
+                if cfg.train_mask_frac > 0:
+                    mb = random_bin_mask(len(idx), xb.shape[1], cfg.train_mask_frac * torch.rand(1).item(), device)
+                    xb = xb.masked_fill(mb, cfg.sentinel)
+                with torch.autocast(device.type, dtype=torch.float16, enabled=use_amp):
+                    pred = model(xb, mb)
+                loss = loss_fn(pred.float(), yb)
+                opt.zero_grad(set_to_none=True)
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], cfg.grad_clip)
+                scaler.step(opt)
+                scaler.update()
+                sched.step()
+                run_loss += loss.item() * len(idx)
+                n_seen += len(idx)
+                if writer is not None:
+                    global_step = (epoch - 1) * steps_per_epoch + step + 1
+                    writer.add_scalar('batch/train_mse', loss.item(), global_step)
+                    for group_index, group in enumerate(opt.param_groups):
+                        writer.add_scalar(f'lr/group_{group_index}', group['lr'], global_step)
+                if step % 100 == 0:
+                    rate = n_seen / (time.time() - t_ep)
+                    print(f"  ep {epoch} step {step}/{steps_per_epoch} loss {loss.item():.4f} "
+                          f"({rate:.0f} spectra/s, ETA epoch {(len(train_ids) - n_seen) / rate / 60:.1f} min)")
+                if not math.isfinite(loss.item()):
+                    raise FloatingPointError("non-finite loss: try a smaller lr or n_layers, or fp32 for this model")
+
+            val_pred = predict(model, data, val_ids, cfg.eval_batch_size)
+            val_scaled = (val_pred - data["y_mean"]) / data["y_scale"]
+            val_mse = float(((val_scaled - (data["y"][val_ids] - data["y_mean"]) / data["y_scale"]) ** 2).mean())
+            met = regression_metrics(val_pred, data["y"][val_ids])
+            rec = dict(epoch=epoch, train_mse=run_loss / n_seen, val_mse=val_mse,
+                       epoch_min=(time.time() - t_ep) / 60,
+                       **{f"val_MAE_{t}": met[t]["MAE"] for t in TARGETS})
+            history.append(rec)
+            if writer is not None:
+                for name, value in rec.items():
+                    if name != 'epoch':
+                        writer.add_scalar(f'epoch/{name}', value, epoch)
+                writer.flush()
+            print(f"epoch {epoch}: train MSE {rec['train_mse']:.4f} | val MSE {val_mse:.4f} | "
+                  + " | ".join(f"{t} {met[t]['MAE']:.4g} {u}" for t, u in zip(TARGETS, UNITS))
+                  + f" | {rec['epoch_min']:.1f} min")
+
+            if val_mse < best:
+                best, bad = val_mse, 0
+                torch.save({"trainable": model.trainable_state_dict(), "config": config,
+                            "y_mean": data["y_mean"], "y_scale": data["y_scale"], "epoch": epoch},
+                           out / "best.pt")
+            else:
+                bad += 1
+            torch.save({"trainable": model.trainable_state_dict(), "opt": opt.state_dict(),
+                        "sched": sched.state_dict(), "scaler": scaler.state_dict(), "history": history,
+                        "best": best, "bad": bad, "epoch": epoch, "epochs_total": cfg.epochs,
+                        "sched_steps": sched_steps}, last_ckpt)
+            (out / "history.json").write_text(json.dumps(history, indent=2))
+            if bad >= cfg.patience:
+                print(f"early stopping at epoch {epoch}")
+                break
+            if cfg.max_minutes and (time.time() - t_start) / 60 > cfg.max_minutes:
+                print("time budget reached; rerun with resume=True to continue")
+                break
+    finally:
+        if writer is not None:
+            writer.close()
 
     ck = torch.load(out / "best.pt", map_location=device, weights_only=False)
     model.load_state_dict(ck["trainable"], strict=False)
