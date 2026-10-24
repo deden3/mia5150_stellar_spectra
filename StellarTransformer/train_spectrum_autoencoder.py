@@ -95,7 +95,7 @@ class EncoderBlock(nn.Module):
 
 
 class SpectrumEncoder(nn.Module):
-    """Return one d_model-dimensional CLS representation for each complete spectrum."""
+    """Return one or three d_model-dimensional CLS representations per spectrum."""
 
     def __init__(self, config):
         super().__init__()
@@ -110,15 +110,18 @@ class SpectrumEncoder(nn.Module):
             raise ValueError('patch_size must be a positive integer that divides the spectrum length '
                              f'({self.input_dim}) exactly.')
         self.num_patches = self.input_dim // self.patch_size
-        self.sequence_length = self.num_patches + 1
+        self.num_cls_tokens = config.get('num_cls_tokens', 1)
+        if type(self.num_cls_tokens) is not int or self.num_cls_tokens not in (1, 3):
+            raise ValueError('num_cls_tokens must be 1 or 3.')
+        self.sequence_length = self.num_patches + self.num_cls_tokens
         self.use_fixed_positioning = config.get('use_fixed_positioning', False)
 
         # Each consecutive spectral patch becomes a vector. CLS is a learned summary token;
         # positions distinguish identical fluxes at different wavelengths.
         self.flux_embedding = nn.Linear(self.patch_size, config['d_model'])
-        self.cls_token = nn.Parameter(torch.empty(1, 1, config['d_model']))
+        self.cls_token = nn.Parameter(torch.empty(1, self.num_cls_tokens, config['d_model']))
         if self.use_fixed_positioning:
-            # CLS is zero; spectral coordinates are i / sequence_length.
+            # Sequence coordinates, including every CLS, are i / sequence_length.
             positions = torch.arange(self.sequence_length, dtype=torch.float32)
             self.register_buffer(
                 'fixed_positions', (positions / self.sequence_length).reshape(1, -1, 1)
@@ -156,11 +159,13 @@ class SpectrumEncoder(nn.Module):
                      if self.use_fixed_positioning else self.position_embedding)
         tokens = torch.cat((cls, tokens), dim=1) + positions
 
-        # CLS gathers information through attention; only its final vector is
-        # retained, so the decoder must reconstruct from a d_model-value bottleneck.
+        # Retain the normalized summary tokens after shared attention.
         for block in self.blocks:
             tokens = block(tokens)
-        return self.output_norm(tokens[:, 0])
+        cls_outputs = self.output_norm(tokens[:, :self.num_cls_tokens, :])
+        if self.num_cls_tokens == 1:
+            return cls_outputs[:, 0, :]
+        return cls_outputs
 
 
 class SpectrumAutoencoder(nn.Module):

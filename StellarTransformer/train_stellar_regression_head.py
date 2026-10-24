@@ -36,6 +36,15 @@ from train_spectrum_autoencoder import (
 # Spectrum encoding uses --batch-size; this small head can use larger batches.
 HEAD_BATCH_SIZE = 256
 
+# Rounded reference results supplied for comparisons; updated predictions are unavailable.
+MLP_BASELINE = {
+    'Teff': {'MAE': 52.485, 'R2': 0.987},
+    'FeH': {'MAE': 0.085, 'R2': 0.945},
+    'logg': {'MAE': 0.126, 'R2': 0.860},
+}
+MLP_PREDICTION_LABEL = 'MLP saved predictions (older run)'
+
+
 
 def make_regression_head(latent_dim=128):
     """Map encoder representations to standardized targets."""
@@ -122,12 +131,14 @@ def find_mlp_run(data, requested_run):
             digest.update(saved[name].astype('<i8').tobytes())
     if digest.hexdigest() != data['provenance']['split_sha256']:
         raise ValueError(f'Selected MLP run has different dataset splits: {run}')
-    print('MLP baseline:', run.resolve(), flush=True)
+    print('MLP saved predictions:', run.resolve(), flush=True)
+    print('MLP comparison metrics: supplied rounded MAE/R2 reference; RMSE unavailable. '
+          'Saved prediction/residual plots use the older run.', flush=True)
     return run.resolve()
 
 
 def mlp_baseline_rows(run, row_ids, actual, return_predictions=False):
-    """Recompute baseline metrics on exactly the evaluated test rows."""
+    """Return supplied reference metrics and optionally aligned older predictions."""
 
     # Compare existing predictions without retraining the MLP or changing its files.
     with np.load(run / 'test_predictions.npz', allow_pickle=False) as saved:
@@ -150,8 +161,24 @@ def mlp_baseline_rows(run, row_ids, actual, return_predictions=False):
     # Identical IDs are insufficient if the prepared labels have since changed.
     if not np.allclose(actual, baseline_actual, rtol=1e-7, atol=1e-6):
         raise ValueError('MLP saved test targets do not match the current prepared labels.')
-    rows = regression_rows(actual, predicted, 'MLP_baseline')
+    # Keep historical predictions for plotting only. Do not attribute their RMSE
+    # to the improved reference, or recompute its rounded metrics on smoke subsets.
+    rows = [
+        {'method': 'MLP_baseline', 'split': 'test', 'target': target, 'unit': unit,
+         **MLP_BASELINE[target], 'RMSE': float('nan')}
+        for target, unit in zip(TARGETS, UNITS)
+    ]
     return (rows, predicted) if return_predictions else rows
+
+
+
+def log_validation_mae(writer, data, standardized_predictions, epoch):
+    """Log per-target validation MAE in physical units, matching Frozen LLM tags."""
+    predicted = standardized_predictions.astype(np.float64) * data['scale'] + data['mean']
+    actual = target_values(data, 'validation')
+    rows = regression_rows(actual, predicted, 'transformer', split='validation')
+    for row in rows:
+        writer.add_scalar(f'epoch/val_MAE_{row["target"]}', row['MAE'], epoch)
 
 
 def head_loader(features, targets, batch_size, seed, shuffle):
@@ -308,7 +335,7 @@ def save_error_comparison(actual, predicted, baseline, row_ids, rows, output,
     """Save aligned test predictions, residuals, and physical-unit errors."""
     predictions = [predicted, baseline]
     transformer_label = 'Fine-tuned Transformer' if fine_tune else 'Frozen Transformer'
-    methods = [f'{transformer_label} + MLP head', 'MLP baseline']
+    methods = [f'{transformer_label} + MLP head', MLP_PREDICTION_LABEL]
     fig, axes = plt.subplots(2, 3, figsize=(16, 9), constrained_layout=True)
     for j, (target, unit) in enumerate(zip(TARGETS, UNITS)):
         lower = min(actual[:, j].min(), predicted[:, j].min(), baseline[:, j].min())
@@ -320,7 +347,7 @@ def save_error_comparison(actual, predicted, baseline, row_ids, rows, output,
             ax.plot([lower, upper], [lower, upper], 'k--', lw=1)
             ax.set(xlim=(lower, upper), ylim=(lower, upper),
                    xlabel=f'Actual {target} ({unit})', ylabel=f'Predicted {target} ({unit})',
-                   title=f'{methods[i]}\nMAE={metrics["MAE"]:.3f} {unit}, R²={metrics["R2"]:.3f}')
+                   title=f'{methods[i]}{"; reference metrics" if i == 1 else ""}\nMAE={metrics["MAE"]:.3f} {unit}, R²={metrics["R2"]:.3f}')
     fig.savefig(output / 'prediction_comparison.png', dpi=160)
     if writer is not None:
         writer.add_figure('comparison/predictions', fig, global_step=step, close=False)
@@ -503,10 +530,11 @@ def train(args):
                     encoder, head, validation_loader, device,
                 )
             else:
-                validation_loss, _ = evaluate_head(
+                validation_loss, validation_predicted = evaluate_head(
                     head, features['validation'], scaled_targets['validation'], device,
                 )
             validation_seconds = perf_counter() - validation_started
+            log_validation_mae(writer, data, validation_predicted, epoch)
 
             # Persist each completed epoch and expose the same losses in TensorBoard.
             history.append({
@@ -610,7 +638,8 @@ def train(args):
         plot_predictions(actual, predicted, rows, output / 'prediction_scatter.png')
         save_error_comparison(actual, predicted, baseline_predicted,
                               data['splits']['test'], rows, output,
-                              writer=writer, step=best['epoch'], fine_tune=args.fine_tune)
+                              writer=writer if args.fine_tune else None,
+                              step=best['epoch'], fine_tune=args.fine_tune)
         config['timing']['test_evaluation_and_report_seconds'] = perf_counter() - test_started
 
         print('\nTarget  Transformer MAE  MLP MAE  Transformer R2  MLP R2', flush=True)

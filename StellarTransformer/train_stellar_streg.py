@@ -24,21 +24,24 @@ from train_spectrum_autoencoder import (
     regression_rows, save_csv, save_json, seed_everything, target_values,
 )
 from train_stellar_regression_head import (
-    encoder_digest, evaluate_finetuned, find_mlp_run, make_regression_head,
-    mlp_baseline_rows, plot_predictions, regression_spectrum_loader,
+    MLP_PREDICTION_LABEL, encoder_digest, evaluate_finetuned, find_mlp_run, make_regression_head,
+    log_validation_mae, mlp_baseline_rows, plot_predictions, regression_spectrum_loader,
     train_finetune_epoch,
 )
 
 
 METHOD = 'supervised_transformer_regressor'
 THREE_HEAD_METHOD = 'supervised_transformer_3heads'
+THREE_CLS_METHOD = 'supervised_transformer_3cls_3heads'
 
 
 class StellarRegressionHeads(nn.Module):
     """Independent MLPs returning standardized Teff, FeH, logg in that order."""
 
-    def __init__(self, d_model):
+    def __init__(self, d_model, three_clss=False):
         super().__init__()
+        self.d_model = d_model
+        self.three_clss = three_clss
 
         def make_head():
             return nn.Sequential(
@@ -51,16 +54,28 @@ class StellarRegressionHeads(nn.Module):
         self.logg = make_head()
 
     def forward(self, z):
+        expected = (3, self.d_model) if self.three_clss else (self.d_model,)
+        if z.ndim != len(expected) + 1 or tuple(z.shape[1:]) != expected:
+            raise ValueError(f'Expected regression-head input shaped (B, {expected}).')
+        if self.three_clss:
+            return torch.cat([self.teff(z[:, 0, :]), self.feh(z[:, 1, :]),
+                              self.logg(z[:, 2, :])], dim=1)
         return torch.cat([self.teff(z), self.feh(z), self.logg(z)], dim=1)
 
 
 class SupervisedTransformer(nn.Module):
     """Jointly train a fresh encoder with shared or target-specific MLPs."""
 
-    def __init__(self, model_config, three_mlps=False):
+    def __init__(self, model_config, three_mlps=False, three_clss=False):
         super().__init__()
+        if three_clss and not three_mlps:
+            raise ValueError('three_clss=True requires three_mlps=True.')
+        num_cls_tokens = 3 if three_clss else 1
+        if model_config.get('num_cls_tokens', num_cls_tokens) != num_cls_tokens:
+            raise ValueError('num_cls_tokens is inconsistent with three_clss.')
+        model_config = {**model_config, 'num_cls_tokens': num_cls_tokens}
         self.encoder = SpectrumEncoder(model_config)
-        self.head = (StellarRegressionHeads(model_config['d_model']) if three_mlps
+        self.head = (StellarRegressionHeads(model_config['d_model'], three_clss=three_clss) if three_mlps
                      else make_regression_head(model_config['d_model']))
 
     def forward(self, spectra):
@@ -73,12 +88,14 @@ def load_supervised_model(path, device):
     Outputs are standardized; invert with checkpoint y_scale and y_mean.
     """
     checkpoint = torch.load(path, map_location='cpu', weights_only=True)
-    if checkpoint.get('format_version') != 1 or checkpoint.get('method') not in (METHOD, THREE_HEAD_METHOD):
+    if checkpoint.get('format_version') != 1 or checkpoint.get('method') not in (METHOD, THREE_HEAD_METHOD, THREE_CLS_METHOD):
         raise ValueError('Unsupported supervised Transformer checkpoint.')
     if checkpoint['target_names'] != TARGETS:
         raise ValueError('Checkpoint target order differs from Teff, FeH, logg.')
     model = SupervisedTransformer(
-        checkpoint['model_config'], three_mlps=checkpoint['method'] == THREE_HEAD_METHOD,
+        checkpoint['model_config'],
+        three_mlps=checkpoint['method'] in (THREE_HEAD_METHOD, THREE_CLS_METHOD),
+        three_clss=checkpoint['method'] == THREE_CLS_METHOD,
     )
     model.encoder.load_state_dict(checkpoint['encoder_state'], strict=True)
     model.head.load_state_dict(checkpoint['head_state'], strict=True)
@@ -102,12 +119,14 @@ def logged_batches(loader, log_every):
 
 # Adapted from save_error_comparison: retain reports with an accurate scratch-training label.
 def save_supervised_comparison(actual, predicted, baseline, row_ids, rows, output,
-                          writer=None, step=0, three_mlps=False):
+                          writer=None, step=0, three_mlps=False, three_clss=False):
     """Save aligned test predictions, residuals, and physical-unit errors."""
     predictions = [predicted, baseline]
     transformer_label = 'Supervised Transformer'
+    if three_clss:
+        transformer_label += ' + 3 CLS'
     head_label = '3 MLP heads' if three_mlps else 'MLP head'
-    methods = [f'{transformer_label} + {head_label}', 'MLP baseline']
+    methods = [f'{transformer_label} + {head_label}', MLP_PREDICTION_LABEL]
     fig, axes = plt.subplots(2, 3, figsize=(16, 9), constrained_layout=True)
     for j, (target, unit) in enumerate(zip(TARGETS, UNITS)):
         lower = min(actual[:, j].min(), predicted[:, j].min(), baseline[:, j].min())
@@ -119,7 +138,7 @@ def save_supervised_comparison(actual, predicted, baseline, row_ids, rows, outpu
             ax.plot([lower, upper], [lower, upper], 'k--', lw=1)
             ax.set(xlim=(lower, upper), ylim=(lower, upper),
                    xlabel=f'Actual {target} ({unit})', ylabel=f'Predicted {target} ({unit})',
-                   title=f'{methods[i]}\nMAE={metrics["MAE"]:.3f} {unit}, R²={metrics["R2"]:.3f}')
+                   title=f'{methods[i]}{"; reference metrics" if i == 1 else ""}\nMAE={metrics["MAE"]:.3f} {unit}, R²={metrics["R2"]:.3f}')
     fig.savefig(output / 'prediction_comparison.png', dpi=160)
     if writer is not None:
         writer.add_figure('comparison/predictions', fig, global_step=step, close=False)
@@ -184,7 +203,10 @@ def save_supervised_comparison(actual, predicted, baseline, row_ids, rows, outpu
 
 def train(args):
     started = perf_counter()
-    method = THREE_HEAD_METHOD if args.three_mlps else METHOD
+    if args.three_clss:
+        args.three_mlps = True
+    method = (THREE_CLS_METHOD if args.three_clss
+              else THREE_HEAD_METHOD if args.three_mlps else METHOD)
     seed_everything(args.seed)
     device = choose_device(args.device)
     if device.type == 'cuda':
@@ -199,9 +221,10 @@ def train(args):
         **MODEL_CONFIG, 'd_model': args.d_model, 'latent_dim': args.d_model,
         'n_heads': args.n_heads, 'n_layers': 4, 'dim_feedforward': 4 * args.d_model,
         'dropout': args.dropout, 'use_fixed_positioning': args.use_fixed_positioning,
-        'patch_size': args.patch_size,
+        'patch_size': args.patch_size, 'num_cls_tokens': 3 if args.three_clss else 1,
     }
-    model = SupervisedTransformer(model_config, three_mlps=args.three_mlps).to(device)
+    model = SupervisedTransformer(model_config, three_mlps=args.three_mlps,
+                                  three_clss=args.three_clss).to(device)
     if not all(parameter.requires_grad for parameter in model.parameters()):
         raise RuntimeError('All encoder and head parameters must be trainable.')
     components = {'encoder': model.encoder}
@@ -220,7 +243,8 @@ def train(args):
         data, 'validation', args.batch_size, device, args.seed,
     )
     output = prepare_output(args.output)
-    checkpoint_name = ('best_supervised_transformer_3heads.pt' if args.three_mlps
+    checkpoint_name = ('best_supervised_transformer_3cls.pt' if args.three_clss
+                       else 'best_supervised_transformer_3heads.pt' if args.three_mlps
                        else 'best_supervised_transformer.pt')
     checkpoint_path = output / checkpoint_name
     settings = {key: str(value) if isinstance(value, Path) else value
@@ -230,6 +254,9 @@ def train(args):
         'model_config': model_config, 'training_config': settings,
         'patch_size': args.patch_size, 'num_patches': model.encoder.num_patches,
         'sequence_length': model.encoder.sequence_length,
+        'num_cls_tokens': model.encoder.num_cls_tokens,
+        'd_model': args.d_model, 'n_heads': args.n_heads, 'n_layers': model_config['n_layers'],
+        'learning_rate': args.learning_rate, 'batch_size': args.batch_size,
         'head_dimensions': [args.d_model, 64, 32, 1 if args.three_mlps else 3],
         'head_count': 3 if args.three_mlps else 1, 'head_activation': 'GELU',
         'seed': args.seed, 'target_names': TARGETS, 'units': UNITS,
@@ -240,6 +267,8 @@ def train(args):
         'smoke_test': args.smoke_test, 'mlp_run': str(mlp_run),
         'final_checkpoint': str(checkpoint_path.resolve()),
     }
+    if args.three_clss:
+        config['cls_target_mapping'] = {str(i): target for i, target in enumerate(TARGETS)}
     save_json(output / 'regression_config.json', config)
     history, best_loss, waiting = [], float('inf'), 0
     print(f'TensorBoard: tensorboard --logdir "{RUNS}"', flush=True)
@@ -265,6 +294,7 @@ def train(args):
             validation_started = perf_counter()
             validation_loss, validation_predictions = checked_evaluation(model, validation_loader, device)
             validation_seconds = perf_counter() - validation_started
+            log_validation_mae(writer, data, validation_predictions, epoch)
             steps = len(train_loader)
             row = {
                 'epoch': epoch, 'train_MSE': train_loss, 'validation_MSE': validation_loss,
@@ -329,7 +359,7 @@ def train(args):
         plot_predictions(actual, predicted, rows, output / 'prediction_scatter.png')
         save_supervised_comparison(actual, predicted, baseline_predicted,
                                    data['splits']['test'], rows, output, writer, best['epoch'],
-                                   three_mlps=args.three_mlps)
+                                   three_mlps=args.three_mlps, three_clss=args.three_clss)
         print('\nTarget  Transformer MAE  MLP MAE  Transformer R2  MLP R2', flush=True)
         for transformer_row, mlp_row in zip(rows[:3], rows[3:]):
             print(f'{transformer_row["target"]:<6}  {transformer_row["MAE"]:>15.4f}  '
@@ -362,9 +392,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_data_arguments(parser)
     parser.add_argument('--output', type=Path)
-    parser.add_argument('--prefix', help='Run prefix; defaults to tfr_streg or tfr_streg_3heads.')
+    parser.add_argument('--prefix', help='Run prefix; defaults to tfr_streg, tfr_streg_3heads, or tfr_streg_3cls_3heads.')
     parser.add_argument('--3MLPs', '--three-mlps', dest='three_mlps', action='store_true',
                         help='Use independent Teff, FeH, logg MLPs instead of one shared MLP.')
+    parser.add_argument('--3CLSs', dest='three_clss', action='store_true',
+                        help='Use three target-specific CLS tokens, automatically enabling three independent regression MLPs.')
     parser.add_argument('--epochs', type=int, default=100)
     parser.add_argument('--patience', type=int, default=10)
     parser.add_argument('--learning-rate', type=float, default=1e-4)
@@ -380,8 +412,11 @@ def main():
                         help='Print training progress every this many batches.')
     parser.add_argument('--mlp-run', type=Path)
     args = parser.parse_args()
+    if args.three_clss:
+        args.three_mlps = True
     if args.prefix is None:
-        args.prefix = 'tfr_streg_3heads' if args.three_mlps else 'tfr_streg'
+        args.prefix = ('tfr_streg_3cls_3heads' if args.three_clss
+                       else 'tfr_streg_3heads' if args.three_mlps else 'tfr_streg')
         if args.patch_size > 1:
             args.prefix += f'_p{args.patch_size}'
     if args.patch_size < 1 or MODEL_CONFIG['input_dim'] % args.patch_size != 0:
