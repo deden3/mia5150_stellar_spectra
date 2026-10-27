@@ -1,0 +1,158 @@
+{
+  "method": "supervised_transformer_3cls_3heads",
+  "initialization": "random; joint supervised training",
+  "model_config": {
+    "input_dim": 4000,
+    "patch_size": 50,
+    "d_model": 128,
+    "latent_dim": 128,
+    "n_heads": 4,
+    "n_layers": 4,
+    "dim_feedforward": 512,
+    "dropout": 0.1,
+    "use_fixed_positioning": false,
+    "num_cls_tokens": 3
+  },
+  "training_config": {
+    "data_dir": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\Data\\stellar_data",
+    "spectra": null,
+    "targets": null,
+    "splits": null,
+    "scalers": null,
+    "device": "cuda",
+    "batch_size": 32,
+    "seed": 42,
+    "smoke_test": false,
+    "output": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\transformer_runs\\tfr_streg_3cls_3heads_p50_alr_20261024_131603_371438",
+    "prefix": "tfr_streg_3cls_3heads_p50_alr",
+    "three_mlps": true,
+    "three_clss": true,
+    "epochs": 200,
+    "patience": 20,
+    "learning_rate": 0.0001,
+    "lr_scheduler": "plateau",
+    "lr_factor": 0.5,
+    "lr_patience": 5,
+    "min_lr_ratio": 0.01,
+    "lr_threshold": 0.0,
+    "weight_decay": 0.0001,
+    "max_grad_norm": 1.0,
+    "patch_size": 50,
+    "d_model": 128,
+    "n_heads": 4,
+    "dropout": 0.1,
+    "use_fixed_positioning": false,
+    "log_every": 250,
+    "mlp_run": null
+  },
+  "patch_size": 50,
+  "num_patches": 80,
+  "sequence_length": 83,
+  "num_cls_tokens": 3,
+  "d_model": 128,
+  "n_heads": 4,
+  "n_layers": 4,
+  "learning_rate": 0.0001,
+  "batch_size": 32,
+  "head_dimensions": [
+    128,
+    64,
+    32,
+    1
+  ],
+  "head_count": 3,
+  "head_activation": "GELU",
+  "seed": 42,
+  "target_names": [
+    "Teff",
+    "FeH",
+    "logg"
+  ],
+  "units": [
+    "K",
+    "dex",
+    "dex"
+  ],
+  "y_mean": [
+    5634.8206977120535,
+    -0.9365944650172922,
+    3.951697388385449
+  ],
+  "y_scale": [
+    791.6120724816418,
+    0.6381242207299361,
+    0.603267960479843
+  ],
+  "data_paths": {
+    "spectra": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\Data\\stellar_data\\X_mlp.npy",
+    "targets": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\Data\\stellar_data\\y_mlp.npy",
+    "splits": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\Data\\stellar_data\\mlp_splits.npz",
+    "scalers": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\Data\\stellar_data\\mlp_scalers.npz"
+  },
+  "data_provenance": {
+    "spectra_path": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\Data\\stellar_data\\X_mlp.npy",
+    "spectra_shape": [
+      51421,
+      4000
+    ],
+    "spectra_dtype": "float32",
+    "spectra_size": 822736128,
+    "spectra_mtime_ns": 1791896498597419100,
+    "split_sha256": "d391b2b6a0c8f27ef2140aa88c1c0c0993e31ea08ec98eb1b7a778ee5a98bd05"
+  },
+  "split_counts": {
+    "train": 35000,
+    "validation": 5000,
+    "test": 11421
+  },
+  "device": "cuda",
+  "torch_version": "2.14.1+cu130",
+  "smoke_test": false,
+  "mlp_run": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\runs\\mlp_20261017_155835_434951",
+  "final_checkpoint": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\transformer_runs\\tfr_streg_3cls_3heads_p50_alr_20261024_131603_371438\\best_supervised_transformer_3cls.pt",
+  "cls_target_mapping": {
+    "0": "Teff",
+    "1": "FeH",
+    "2": "logg"
+  },
+  "adaptive_lr": true,
+  "lr_scheduler": "ReduceLROnPlateau",
+  "lr_factor": 0.5,
+  "lr_patience": 5,
+  "lr_threshold": 0.0,
+  "lr_threshold_mode": "rel",
+  "lr_cooldown": 0,
+  "min_lr_ratio": 0.01,
+  "lr_monitor": "validation_standardized_MSE",
+  "lr_group_names": [
+    "model"
+  ],
+  "initial_learning_rates": [
+    0.0001
+  ],
+  "minimum_learning_rates": [
+    1.0000000000000002e-06
+  ],
+  "min_lr": 1.0000000000000002e-06,
+  "initial_learning_rate": 0.0001,
+  "joint_gradients_and_updates_verified": true,
+  "best_epoch_learning_rates": [
+    2.5e-05
+  ],
+  "last_epoch_learning_rates": [
+    3.125e-06
+  ],
+  "final_learning_rates": [
+    3.125e-06
+  ],
+  "final_learning_rate": 3.125e-06,
+  "validation_reload_verified": true,
+  "cuda_peak_allocated_bytes": 96435200,
+  "cuda_peak_reserved_bytes": 121634816,
+  "best_epoch": 64,
+  "best_validation_standardized_MSE": 0.07712210172240203,
+  "test_standardized_MSE": 0.07564019521917127,
+  "epochs_completed": 84,
+  "run_wall_seconds": 3174.96011320001,
+  "mlp_predictions_sha256": "c449e6c5249458b4199f74275fb8adefe219c714fc078d561135faa58fe908a8"
+}

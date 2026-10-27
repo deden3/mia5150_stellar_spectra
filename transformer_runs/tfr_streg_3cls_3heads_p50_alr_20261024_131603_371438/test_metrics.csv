@@ -1,0 +1,7 @@
+method,split,target,unit,MAE,RMSE,R2
+supervised_transformer_3cls_3heads,test,Teff,K,59.56498015667883,100.42413294388675,0.9842646345579966
+supervised_transformer_3cls_3heads,test,FeH,dex,0.10052553554504236,0.1635120166232338,0.9349864649434821
+supervised_transformer_3cls_3heads,test,logg,dex,0.1301587535247704,0.22985131940962478,0.855371460588739
+MLP_baseline,test,Teff,K,52.485,nan,0.987
+MLP_baseline,test,FeH,dex,0.085,nan,0.945
+MLP_baseline,test,logg,dex,0.126,nan,0.86

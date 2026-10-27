@@ -1,0 +1,33 @@
+{
+  "checkpoint_file": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\runs\\mlp_20261017_155835_434951\\best_model.pt",
+  "checkpoint_sha256": "fc44bb9a7d6928730fb30a4c327eb2b37fdaa0c46ac35f4978f3e346661ce301",
+  "transformer_checkpoint": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\transformer_runs\\tfr_streg_3cls_3heads_p50_alr_20261024_131603_371438\\best_supervised_transformer_3cls.pt",
+  "transformer_checkpoint_sha256": "09058904193242924a320b4a147e4c22324769533f1ccb0cdbc90c2cb7fdec41",
+  "transformer_batch_size": 32,
+  "llm_checkpoint": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\Frozen LLM\\runs_llm\\qwen15b_frozen_p80\\best.pt",
+  "llm_checkpoint_sha256": "53637a856086459bf27f22efbf696520c044870da85d99b7ddae4d23a4626d20",
+  "llm_batch_size": 256,
+  "timing_scope": "warm-up excluded; preprocessing, transfers and forward inference included; CUDA synchronized",
+  "data_dir": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\Data\\stellar_data",
+  "split_file": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\runs\\mlp_20261017_155835_434951\\split_ids.npz",
+  "test_row_ids_sha256": "20687f89c6022ce72720f01a5ce1b5030f95790cd9c8e77ae6bf674ab4ff5377",
+  "test_spectra_sha256": "d5f6dbe22b53d5ef7bee3c0171dcef562c457604637fcc7f4583105ee247a821",
+  "test_targets_sha256": "b942a6c03cf54bc689cd048c8d13ca4a063624eac88cfc741a467837829c3222",
+  "test_count": 11421,
+  "target_names": [
+    "Teff",
+    "FeH",
+    "logg"
+  ],
+  "contamination": {
+    "steps": 100,
+    "increment_percent": 1,
+    "c_block_size": 5,
+    "seed": 42,
+    "statistics": "per wavelength across clean test spectra",
+    "mask": "shared across spectra; cumulative nonoverlapping bins",
+    "outliers": "mean plus random sign times uniform (3, 10) sigma"
+  },
+  "device": "cuda",
+  "batch_size": 128
+}
