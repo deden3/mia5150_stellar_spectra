@@ -7,6 +7,7 @@ Example:
 
 import argparse
 import csv
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -32,7 +33,7 @@ from train_spectrum_autoencoder import autocast_context
 
 REFERENCE_RUN = ROOT / 'runs' / 'mlp_20261017_155835_434951'
 DATA = ROOT / 'Data' / 'stellar_data'
-OUT = ROOT / 'StellarStability' / 'results' / 'contamination_comparison'
+OUT = ROOT / 'StellarStability'
 TRANSFORMER_RUN = ROOT / 'transformer_runs' / 'tfr_streg_3cls_3heads_p50_alr_20261024_131603_371438'
 LLM_RUN = ROOT / 'Frozen LLM' / 'runs_llm' / 'qwen15b_frozen_p80'
 SEED = 42
@@ -285,6 +286,7 @@ def run_contamination(X_test, actual, row_ids, predictors, output,
     contaminated = X_test.copy()
     baseline = {}
     results = []
+    average_results = []
     timings = []
     for step in range(101):
         if step:
@@ -311,26 +313,122 @@ def run_contamination(X_test, actual, row_ids, predictors, output,
                     denominator = baseline[key][metric]
                     row[f'{metric}_ratio'] = row[metric] / denominator if denominator else float('nan')
                 results.append(row)
+            # Average dimensionless ratios, giving each stellar target equal weight.
+            average_row = {'method': name, 'contamination_percent': step}
+            for metric in ['MAE', 'RMSE', 'R2']:
+                average_row[f'{metric}_ratio'] = float(np.mean([
+                    row[f'{metric}_ratio'] for row in rows
+                ]))
+            average_results.append(average_row)
         contaminated.setflags(write=True)
         if step % 10 == 0:
             print(f'Contamination: {step}% ({round(step * X_test.shape[1] / 100)} bins per spectrum)', flush=True)
         # Save partial results so a long LLM sweep remains inspectable.
         save_rows(output / 'contamination_metrics.csv', results)
+        save_rows(output / 'contamination_average_ratios.csv', average_results)
         save_rows(output / 'inference_timings.csv', timings)
     for name in predictors:
         selected = [r for r in timings if r['model'] == name]
         average = sum(r['seconds'] for r in selected) / sum(r['spectra'] for r in selected)
         print(f'{name} average across all test passes: {1000 * average:.4f} ms/spectrum')
+    scores = contamination_sweep_scores(results)
+    save_rows(output / 'contamination_sweep_scores.csv', scores)
+    for row in scores:
+        print(f'{row["method"]} {row["metric"]} final sweep score: '
+              f'{row["sweep_score"]:.6g}', flush=True)
     return results
 
 
+def contamination_sweep_scores(rows):
+    """Integrate mean target ratios over 0–100% contamination, then divide by 100."""
+    scores = []
+    for name in dict.fromkeys(row['method'] for row in rows):
+        selected = [row for row in rows if row['method'] == name]
+        steps = np.array(sorted({float(row['contamination_percent']) for row in selected}))
+        if len(steps) < 2 or steps[0] != 0 or steps[-1] != 100:
+            raise ValueError('Sweep scores require the complete 0–100% contamination range.')
+        for metric in ['MAE', 'RMSE', 'R2']:
+            averages = np.array([
+                np.mean([float(row[f'{metric}_ratio']) for row in selected
+                         if float(row['contamination_percent']) == step])
+                for step in steps
+            ])
+            # Explicit trapezoidal integration also supports older NumPy versions.
+            area = np.sum(np.diff(steps) * (averages[:-1] + averages[1:]) / 2)
+            scores.append({'method': name, 'metric': metric,
+                           'sweep_score': float(area / 100)})
+    return scores
+
+
+def run_noise_reference(X_test, actual, row_ids, predictors, clean_predictions,
+                        output, seed, device):
+    """Evaluate independent Gaussian flux as an exploratory noise reference."""
+    mean = X_test.mean(axis=0, dtype=np.float64)
+    std = X_test.std(axis=0, dtype=np.float64)
+    rng = np.random.default_rng(seed)
+    noise = rng.normal(mean, std, size=X_test.shape).astype(np.float32)
+    if not np.isfinite(noise).all():
+        raise ValueError('Nonfinite noise inputs.')
+    noise.setflags(write=False)
+    np.savez_compressed(output / 'noise_inputs.npz', mean=mean, std=std,
+                        inputs=noise, row_ids=row_ids, seed=seed)
+    print(f'Noise reference: {noise.shape}; mean flux={X_test.mean():.6g}, '
+          f'global flux std={X_test.std():.6g}', flush=True)
+    metrics, responses, averages = [], [], []
+    saved = {'row_ids': row_ids, 'actual': actual}
+    for name, predict in predictors.items():
+        predicted, seconds = timed_prediction(predict, noise, device)
+        clean = clean_predictions[name]
+        clean_rows = quality_rows(actual, clean, name)
+        noise_rows = quality_rows(actual, predicted, name)
+        saved[name] = predicted
+        for j, (row, baseline) in enumerate(zip(noise_rows, clean_rows)):
+            for metric in ['MAE', 'RMSE', 'R2']:
+                denominator = baseline[metric]
+                row[f'clean_{metric}'] = denominator
+                row[f'{metric}_ratio'] = row[metric] / denominator if denominator else float('nan')
+            metrics.append(row)
+            clean_mean = float(clean[:, j].mean())
+            noise_mean = float(predicted[:, j].mean())
+            clean_std = float(clean[:, j].std())
+            noise_std = float(predicted[:, j].std())
+            responses.append({
+                'method': name, 'target': row['target'], 'unit': row['unit'],
+                'clean_prediction_mean': clean_mean, 'noise_prediction_mean': noise_mean,
+                'clean_prediction_std': clean_std, 'noise_prediction_std': noise_std,
+                'prediction_mean_change': noise_mean - clean_mean,
+                'prediction_mean_ratio': noise_mean / clean_mean if clean_mean else float('nan'),
+                'prediction_std_ratio': noise_std / clean_std if clean_std else float('nan'),
+                'mean_absolute_prediction_change': float(np.abs(predicted[:, j] - clean[:, j]).mean()),
+            })
+        average = {'method': name, 'seconds': seconds}
+        for metric in ['MAE', 'RMSE', 'R2']:
+            average[f'{metric}_ratio'] = float(np.mean([
+                row[f'{metric}_ratio'] for row in noise_rows
+            ]))
+        # Physical MAE/RMSE cannot be averaged across kelvin and dex.
+        # Clean MAE/RMSE normalization gives comparable, dimensionless averages.
+        average['R2'] = float(np.mean([row['R2'] for row in noise_rows]))
+        average['clean_R2'] = float(np.mean([row['R2'] for row in clean_rows]))
+        averages.append(average)
+        print(f'{name} noise reference: mean MAE ratio={average["MAE_ratio"]:.4f}, '
+              f'RMSE ratio={average["RMSE_ratio"]:.4f}, '
+              f'R2={average["R2"]:.4f}', flush=True)
+        save_rows(output / 'noise_metrics.csv', metrics)
+        save_rows(output / 'noise_prediction_responses.csv', responses)
+        save_rows(output / 'noise_average_metrics.csv', averages)
+    np.savez_compressed(output / 'noise_predictions.npz', **saved)
+
+
 def plot_contamination(rows, model_names, path, show=True):
-    """Rows are metrics; columns are models; colored curves are stellar targets."""
+    """Plot target ratios and their arithmetic mean for each metric and model."""
     if len(model_names) > 3:
         raise ValueError('The comparison figure supports up to three models.')
     fig, axes = plt.subplots(3, 3, figsize=(16, 11), sharex=True,
                              sharey='row', constrained_layout=True)
     metrics = ['MAE', 'RMSE', 'R2']
+    scores = {(row['method'], row['metric']): row['sweep_score']
+              for row in contamination_sweep_scores(rows)}
     for column in range(3):
         name = model_names[column] if column < len(model_names) else None
         axes[0, column].set_title(name or f'Model {column + 1} (reserved)')
@@ -353,6 +451,18 @@ def plot_contamination(rows, model_names, path, show=True):
                 ax.plot([float(r['contamination_percent']) for r in selected],
                         [float(r[f'{metric}_ratio']) for r in selected],
                         color=color, label=target)
+            model_rows = [r for r in rows if r['method'] == name]
+            steps = sorted({float(r['contamination_percent']) for r in model_rows})
+            average_ratios = [
+                np.mean([float(r[f'{metric}_ratio']) for r in model_rows
+                         if float(r['contamination_percent']) == step])
+                for step in steps
+            ]
+            ax.plot(steps, average_ratios, color='black', linewidth=2.2,
+                    linestyle='--', label='Arithmetic mean (3 targets)')
+            ax.text(0.03, 0.97, f'Sweep score: {scores[name, metric]:.3f}',
+                    transform=ax.transAxes, va='top', fontsize=9,
+                    bbox={'facecolor': 'white', 'alpha': 0.8, 'edgecolor': 'none'})
             ax.legend(fontsize=9)
     fig.suptitle('Cumulative outlier contamination: metric ratios to clean baselines', fontsize=14)
     fig.savefig(path, dpi=180)
@@ -393,12 +503,16 @@ def main():
     parser.add_argument('--data-dir', type=Path, default=DATA)
     parser.add_argument('--split-file', type=Path, default=REFERENCE_RUN / 'split_ids.npz',
                         help='Common saved split for every model, independent of checkpoint choice.')
-    parser.add_argument('--output', type=Path, default=OUT)
+    parser.add_argument('--output', type=Path, default=OUT,
+                        help='Parent directory for results_date_time/contamination_comparison per run.')
     parser.add_argument('--batch-size', type=int, default=128)
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
     parser.add_argument('--c-block-size', type=int, default=5)
     parser.add_argument('--seed', type=int, default=SEED)
     parser.add_argument('--clean-only', action='store_true')
+    parser.add_argument('--noise-reference', action='store_true',
+                        help='Also evaluate Gaussian noise using clean per-wavelength mean/std; '
+                             'combine with --clean-only to skip the contamination sweep.')
     parser.add_argument('--no-show', action='store_true',
                         help='Save the graph without opening an interactive window.')
     args = parser.parse_args()
@@ -439,7 +553,9 @@ def main():
             llm, llm_mean, llm_scale, inputs, args.llm_batch_size, device,
         ),
     }
-    args.output.mkdir(parents=True, exist_ok=True)
+    run_timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+    args.output = args.output / f'results_{run_timestamp}' / 'contamination_comparison'
+    args.output.mkdir(parents=True, exist_ok=False)
     rows, clean_timings, predictions = [], [], {}
     for name, predict in predictors.items():
         predict(X_test[:2])  # Warm up kernels; exclude this from reported timing.
@@ -475,6 +591,14 @@ def main():
         'test_spectra_sha256': hashlib.sha256(X_test.tobytes()).hexdigest(),
         'test_targets_sha256': hashlib.sha256(actual.tobytes()).hexdigest(),
         'test_count': len(row_ids), 'target_names': TARGETS,
+        'noise_reference': {
+            'enabled': args.noise_reference, 'seed': args.seed,
+            'distribution': 'independent Gaussian per sample and wavelength',
+            'statistics': 'mean and population std across clean median-normalized test spectra',
+            'interpretation': 'exploratory noise reference, not a mathematical upper bound',
+            'global_flux_mean': float(X_test.mean(dtype=np.float64)),
+            'global_flux_std': float(X_test.std(dtype=np.float64)),
+        },
         'contamination': None if args.clean_only else {
             'steps': 100, 'increment_percent': 1, 'c_block_size': args.c_block_size,
             'seed': args.seed, 'statistics': 'per wavelength across clean test spectra',
@@ -485,6 +609,9 @@ def main():
     (args.output / 'evaluation_config.json').write_text(
         json.dumps(metadata, indent=2), encoding='utf-8',
     )
+    if args.noise_reference:
+        run_noise_reference(X_test, actual, row_ids, predictors, predictions,
+                            args.output, args.seed, device)
     if not args.clean_only:
         results = run_contamination(
             X_test, actual, row_ids, predictors, args.output, args.c_block_size, args.seed, device,
