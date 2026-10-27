@@ -25,11 +25,12 @@ from torch.utils.tensorboard import SummaryWriter
 
 # Sharing Stage 1 utilities preserves the encoder, split handling, and target order.
 from train_spectrum_autoencoder import (
-    ROOT, RUNS, TARGETS, UNITS, SpectrumDataset, SpectrumEncoder,
-    add_data_arguments, autocast_context, choose_device,
-    extract_latents, file_sha256, load_autoencoder, load_prepared_data,
-    make_spectrum_loader, prepare_output, regression_rows, save_csv, save_json,
-    seed_everything, target_values,
+    ROOT, RUNS, SEED, TARGETS, UNITS, SpectrumDataset, SpectrumEncoder,
+    add_data_arguments, add_lr_arguments, autocast_context, choose_device,
+    extract_latents, file_sha256, learning_rates, load_autoencoder, load_prepared_data,
+    lr_run_prefix, make_lr_scheduler, make_spectrum_loader, prepare_output,
+    record_best_learning_rates, regression_rows, save_csv, save_json, seed_everything, seed_run_prefix,
+    step_lr_scheduler, target_values, validate_lr_arguments,
 )
 
 
@@ -503,6 +504,12 @@ def train(args):
                                      weight_decay=args.weight_decay)
         train_loader = head_loader(features['train'], scaled_targets['train'],
                                    args.head_batch_size, args.seed, True)
+    group_names = ['encoder', 'head'] if args.fine_tune else ['head']
+    scheduler = make_lr_scheduler(
+        optimizer, args, config, group_names, monitor='validation_standardized_MSE',
+    )
+    if scheduler is not None and args.fine_tune:
+        del expected_groups, group, expected
     best_loss, waiting, history = float('inf'), 0, []
     head_path = output / ('best_finetuned_model.pt' if args.fine_tune else 'best_regression_head.pt')
     config['final_checkpoint'] = str(head_path.resolve())
@@ -514,6 +521,7 @@ def train(args):
     with SummaryWriter(str(output / 'tensorboard')) as writer:
         writer.add_text('configuration', json.dumps(config, indent=2))
         for epoch in range(1, args.epochs + 1):
+            epoch_rates = learning_rates(optimizer) if scheduler is not None else None
             train_started = perf_counter()
             if args.fine_tune:
                 train_loss, successful_steps = train_finetune_epoch(
@@ -534,6 +542,8 @@ def train(args):
                     head, features['validation'], scaled_targets['validation'], device,
                 )
             validation_seconds = perf_counter() - validation_started
+            if scheduler is not None and not np.isfinite(validation_loss):
+                raise ValueError('Nonfinite validation loss cannot control learning-rate scheduling.')
             log_validation_mae(writer, data, validation_predicted, epoch)
 
             # Persist each completed epoch and expose the same losses in TensorBoard.
@@ -541,7 +551,8 @@ def train(args):
                 'epoch': epoch, 'train_MSE': train_loss, 'validation_MSE': validation_loss,
                 'train_seconds': train_seconds, 'validation_seconds': validation_seconds,
             })
-            save_csv(output / 'training_history.csv', history)
+            if scheduler is None:
+                save_csv(output / 'training_history.csv', history)
             writer.add_scalar('loss/train_standardized_MSE', train_loss, epoch)
             writer.add_scalar('loss/validation_standardized_MSE', validation_loss, epoch)
             writer.add_scalar('progress/epoch', epoch, epoch)
@@ -556,6 +567,8 @@ def train(args):
             # Frozen runs reference source weights; fine-tuned runs save both components.
             if validation_loss < best_loss:
                 best_loss, waiting = validation_loss, 0
+                if scheduler is not None:
+                    record_best_learning_rates(config, epoch_rates)
                 saved_checkpoint = {
                     'format_version': 1, 'head_state': head.state_dict(),
                     'config': config, 'epoch': epoch, 'validation_MSE': validation_loss,
@@ -579,6 +592,13 @@ def train(args):
                 torch.save(saved_checkpoint, head_path)
             else:
                 waiting += 1
+            if scheduler is not None:
+                step_lr_scheduler(
+                    scheduler, validation_loss, epoch_rates, config, history[-1], writer,
+                    epoch, log_current=not args.fine_tune,
+                )
+                save_csv(output / 'training_history.csv', history)
+                save_json(output / 'regression_config.json', config)
             writer.flush()
 
             # Stop after consecutive non-improving epochs, not from test performance.
@@ -593,9 +613,12 @@ def train(args):
 
         # 5. Restore the validation-selected head before the first test encoding.
         # Test labels and errors have not influenced training or early stopping.
+        if scheduler is not None:
+            del saved_checkpoint
+        del scheduler, optimizer
         if args.fine_tune:
             # Release final-epoch GPU weights before rebuilding the selected model.
-            del optimizer, encoder, head
+            del encoder, head
             encoder, head, best = load_finetuned_model(head_path, device)
             _, restored_validation = evaluate_finetuned(encoder, head, validation_loader, device)
             np.testing.assert_allclose(
@@ -691,6 +714,7 @@ def main():
     # cached-feature head, alongside checkpoint, baseline, and training settings.
     parser = argparse.ArgumentParser(description=__doc__)
     add_data_arguments(parser, include_smoke_test=False)
+    parser.set_defaults(seed=None)
     parser.add_argument('--checkpoint', type=Path,
                         default=RUNS / 'tfr_aenc_20261017_183814_062427' / 'best_autoencoder.pt')
     parser.add_argument('--output', type=Path,
@@ -713,7 +737,11 @@ def main():
                         help='Learning rate for pretrained encoder during fine-tuning.')
     parser.add_argument('--max-grad-norm', type=float, default=1.0)
     parser.add_argument('--weight-decay', type=float, default=1e-4)
+    add_lr_arguments(parser)
     args = parser.parse_args()
+    specified_seed = args.seed
+    if args.seed is None:
+        args.seed = SEED
     if args.prefix is not None and (not args.prefix or any(
             not (character.isalnum() or character in '_-') for character in args.prefix)):
         parser.error('Prefix must contain only letters, numbers, underscores, or hyphens.')
@@ -735,9 +763,12 @@ def main():
         parser.error('Maximum gradient norm must be finite and positive.')
     if not np.isfinite(args.weight_decay) or args.weight_decay < 0:
         parser.error('Weight decay must be finite and nonnegative.')
+    validate_lr_arguments(parser, args)
 
     if args.output is None:
         prefix = args.prefix or ('tfr_ftune' if args.fine_tune else 'tfr_rhead')
+        prefix = seed_run_prefix(prefix, specified_seed)
+        prefix = lr_run_prefix(prefix, args)
         args.output = RUNS / f'{prefix}_{datetime.now().strftime("%Y%m%d_%H%M%S_%f")}'
 
     # If encoding runs out of GPU memory, reduce its batch size while preserving

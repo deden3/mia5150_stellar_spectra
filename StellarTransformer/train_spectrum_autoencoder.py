@@ -237,6 +237,145 @@ def autocast_context(device):
     return torch.autocast('cuda', dtype=torch.float16) if device.type == 'cuda' else nullcontext()
 
 
+LR_ARGUMENTS = {'lr_scheduler', 'lr_factor', 'lr_patience', 'min_lr_ratio', 'lr_threshold'}
+
+
+def add_lr_arguments(parser):
+    parser.add_argument('--lr-scheduler', choices=['none', 'plateau'], default='none',
+                        help='Optional validation-driven learning-rate scheduler (default: none).')
+    parser.add_argument('--lr-factor', type=float, default=0.5,
+                        help='Learning-rate multiplier on a plateau (default: 0.5).')
+    parser.add_argument('--lr-patience', type=int, default=5,
+                        help='Allowed non-improving epochs before reducing the rate (default: 5).')
+    parser.add_argument('--min-lr-ratio', type=float, default=0.01,
+                        help="Minimum fraction of each group's initial rate (default: 0.01).")
+    parser.add_argument('--lr-threshold', type=float, default=0.0,
+                        help='Relative improvement threshold for scheduling (default: 0).')
+
+
+def validate_lr_arguments(parser, args):
+    """Reject invalid active scheduler settings before loading data."""
+    if args.lr_scheduler == 'none':
+        return
+    if not np.isfinite(args.lr_factor) or not 0 < args.lr_factor < 1:
+        parser.error('--lr-factor must be finite and strictly between 0 and 1.')
+    if args.lr_patience < 0:
+        parser.error('--lr-patience must be nonnegative.')
+    if not np.isfinite(args.min_lr_ratio) or not 0 < args.min_lr_ratio <= 1:
+        parser.error('--min-lr-ratio must be finite and in (0, 1].')
+    if not np.isfinite(args.lr_threshold) or args.lr_threshold < 0:
+        parser.error('--lr-threshold must be finite and nonnegative.')
+    initial_rates = [args.learning_rate]
+    if getattr(args, 'fine_tune', False):
+        initial_rates.append(args.encoder_learning_rate)
+    for rate in initial_rates:
+        minimum = rate * args.min_lr_ratio
+        if not np.isfinite(minimum) or not 0 < minimum <= rate:
+            parser.error('Resolved minimum learning rates must be finite, positive, and <= initial rates.')
+
+
+def layer_run_prefix(prefix, args, n_heads=None):
+    """Label explicit layer/head counts, keeping an adaptive suffix last."""
+    n_layers = getattr(args, 'n_layers', None)
+    if n_layers is None and n_heads is None:
+        return prefix
+    adaptive_suffix = '_alr' if prefix.endswith('_alr') else ''
+    stem = prefix.removesuffix('_alr')
+    suffixes = []
+    if n_layers is not None:
+        suffixes.append(f'L{n_layers}')
+    if n_heads is not None:
+        suffixes.append(f'AH{n_heads}')
+    for suffix in suffixes:
+        if suffix not in stem.split('_'):
+            stem += f'_{suffix}'
+    return stem + adaptive_suffix
+
+
+def seed_run_prefix(prefix, seed):
+    """Label an explicit seed, keeping an existing adaptive suffix last."""
+    if seed is None:
+        return prefix
+    adaptive_suffix = '_alr' if prefix.endswith('_alr') else ''
+    stem = prefix.removesuffix('_alr')
+    seed_suffix = f'SEED{seed}'
+    if seed_suffix not in stem.split('_'):
+        stem += f'_{seed_suffix}'
+    return stem + adaptive_suffix
+
+
+def lr_run_prefix(prefix, args):
+    if getattr(args, 'lr_scheduler', 'none') == 'plateau' and not prefix.endswith('_alr'):
+        return f'{prefix}_alr'
+    return prefix
+
+
+def learning_rates(optimizer):
+    return [float(group['lr']) for group in optimizer.param_groups]
+
+
+def make_lr_scheduler(optimizer, args, config, group_names, monitor):
+    """Configure an optional scheduler without changing disabled-run metadata."""
+    if getattr(args, 'lr_scheduler', 'none') == 'none':
+        return None
+    initial_rates = learning_rates(optimizer)
+    minimum_rates = [rate * args.min_lr_ratio for rate in initial_rates]
+    if len(group_names) != len(initial_rates):
+        raise ValueError('Scheduler group names must match optimizer groups.')
+    if any(not np.isfinite(rate) or rate <= 0 for rate in minimum_rates):
+        raise ValueError('Minimum learning rates must be finite and positive.')
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode='min', factor=args.lr_factor, patience=args.lr_patience,
+        threshold=args.lr_threshold, threshold_mode='rel', cooldown=0, min_lr=minimum_rates,
+    )
+    config.update({
+        'adaptive_lr': True, 'lr_scheduler': 'ReduceLROnPlateau',
+        'lr_factor': args.lr_factor, 'lr_patience': args.lr_patience,
+        'lr_threshold': args.lr_threshold, 'lr_threshold_mode': 'rel', 'lr_cooldown': 0,
+        'min_lr_ratio': args.min_lr_ratio, 'lr_monitor': monitor,
+        'lr_group_names': list(group_names), 'initial_learning_rates': initial_rates,
+        'minimum_learning_rates': minimum_rates,
+    })
+    if len(initial_rates) == 1:
+        config.update({'min_lr': minimum_rates[0], 'initial_learning_rate': initial_rates[0]})
+    return scheduler
+
+
+def record_best_learning_rates(config, epoch_rates):
+    """Snapshot rates used by the selected weights before the next scheduler step."""
+    config['best_epoch_learning_rates'] = epoch_rates.copy()
+    config['last_epoch_learning_rates'] = epoch_rates.copy()
+    config['final_learning_rates'] = epoch_rates.copy()
+    if len(epoch_rates) == 1:
+        config['final_learning_rate'] = epoch_rates[0]
+
+
+def step_lr_scheduler(scheduler, validation_loss, epoch_rates, config, row, writer,
+                      epoch, log_current=True):
+    """Step after checkpoint selection and log used versus next-epoch rates."""
+    if not np.isfinite(validation_loss):
+        raise ValueError('Scheduler requires finite validation loss.')
+    scheduler.step(validation_loss)
+    next_rates = learning_rates(scheduler.optimizer)
+    config['last_epoch_learning_rates'] = epoch_rates.copy()
+    config['final_learning_rates'] = next_rates.copy()
+    single_group = len(epoch_rates) == 1
+    if single_group:
+        config['final_learning_rate'] = next_rates[0]
+    for name, used, next_rate in zip(config['lr_group_names'], epoch_rates, next_rates):
+        key = 'learning_rate' if single_group else f'{name}_learning_rate'
+        tag = 'learning_rate' if single_group else f'learning_rate/{name}'
+        next_tag = 'next_learning_rate' if single_group else f'next_learning_rate/{name}'
+        row.update({key: used, f'next_{key}': next_rate})
+        if log_current:
+            writer.add_scalar(tag, used, epoch)
+        writer.add_scalar(next_tag, next_rate, epoch)
+        if next_rate < used:
+            label = 'learning rate' if single_group else f'{name} learning rate'
+            print(f'Epoch {epoch}: {label} reduced from {used:.6g} to {next_rate:.6g} '
+                  'for the next epoch.', flush=True)
+
+
 def add_data_arguments(parser, include_smoke_test=True):
     # Keep data selection, encoding batch size, and sampling options consistent
     # across stages; individual file paths can override the shared data folder.
@@ -581,7 +720,8 @@ def train(args):
     # FP32; GradScaler is active only for CUDA mixed-precision training.
     model_config = {
         **MODEL_CONFIG, 'd_model': args.d_model, 'latent_dim': args.d_model,
-        'n_heads': args.n_heads, 'dropout': args.dropout,
+        'n_heads': args.n_heads, 'n_layers': getattr(args, 'n_layers', MODEL_CONFIG['n_layers']),
+        'dropout': args.dropout,
         'use_fixed_positioning': args.use_fixed_positioning,
     }
     positioning = ('fixed normalized coordinates with trainable projection'
@@ -608,6 +748,9 @@ def train(args):
         'normalization_order': 'pre-norm blocks, final CLS LayerNorm',
         'activation': 'GELU', 'decoder_dimensions': [model_config['d_model'], 512, 1024, 4000],
     }
+    scheduler = make_lr_scheduler(
+        optimizer, args, config, ['model'], 'validation_reconstruction_MSE',
+    )
     save_json(output / 'config.json', config)
     best_loss, waiting, history = float('inf'), 0, []
     checkpoint_path = output / 'best_autoencoder.pt'
@@ -625,6 +768,8 @@ def train(args):
     with SummaryWriter(str(output / 'tensorboard')) as writer:
         writer.add_text('configuration', json.dumps(config, indent=2))
         for epoch in range(1, args.epochs + 1):
+            if scheduler is not None:
+                epoch_rates = learning_rates(optimizer)
             print(f'Starting epoch {epoch}/{args.epochs}', flush=True)
             epoch_started = perf_counter()
             train_loss, steps = train_epoch(model, train_loader, optimizer, scaler,
@@ -634,6 +779,8 @@ def train(args):
             validation = reconstruction_metrics(model, validation_loader, device)
             validation_seconds = perf_counter() - validation_started
             validation_loss = validation['MSE']
+            if scheduler is not None and not np.isfinite(validation_loss):
+                raise ValueError('Scheduler requires finite validation loss.')
 
             # Persist history each epoch so completed progress remains inspectable
             # if the run stops; TensorBoard provides the corresponding live curves.
@@ -643,7 +790,8 @@ def train(args):
                 'train_seconds': train_seconds, 'validation_seconds': validation_seconds,
                 'train_validation_seconds': train_seconds + validation_seconds,
             })
-            save_csv(output / 'history.csv', history)
+            if scheduler is None:
+                save_csv(output / 'history.csv', history)
             writer.add_scalar('reconstruction/train_MSE', train_loss, epoch)
             writer.add_scalar('reconstruction/validation_MSE', validation_loss, epoch)
             writer.add_scalar('reconstruction/validation_constant_MSE', validation['constant_MSE'], epoch)
@@ -658,6 +806,8 @@ def train(args):
             # positional embeddings, and decoder; split IDs preserve row provenance.
             if validation_loss < best_loss:
                 best_loss, waiting = validation_loss, 0
+                if scheduler is not None:
+                    record_best_learning_rates(config, epoch_rates)
                 torch.save({
                     'format_version': 1, 'model_config': model_config,
                     'model_state': model.state_dict(), 'run_config': config,
@@ -668,6 +818,12 @@ def train(args):
                 }, checkpoint_path)
             else:
                 waiting += 1
+            if scheduler is not None:
+                step_lr_scheduler(
+                    scheduler, validation_loss, epoch_rates, config, history[-1], writer, epoch,
+                )
+                save_csv(output / 'history.csv', history)
+                save_json(output / 'config.json', config)
             writer.flush()
 
             # Patience counts consecutive epochs without a new validation minimum.
@@ -678,6 +834,8 @@ def train(args):
     fit_seconds = perf_counter() - fit_started
 
     # Reload from disk and verify both required output shapes without test data.
+    if scheduler is not None:
+        del scheduler, optimizer, model
     restored, checkpoint = load_autoencoder(checkpoint_path, device, data, args.smoke_test)
     example = next(iter(validation_loader)).to(device)
     with torch.inference_mode(), autocast_context(device):
@@ -751,6 +909,8 @@ def main():
     # Expose embedding and latent width alongside training settings.
     parser = argparse.ArgumentParser(description=__doc__)
     add_data_arguments(parser)
+    parser.set_defaults(seed=None)
+    add_lr_arguments(parser)
     parser.add_argument('--output', type=Path,
                         help='Output directory; default: transformer_runs/PREFIX_YYYYMMDD_HHMMSS_microseconds. '
                              'Add a numbered suffix if the directory contains results.')
@@ -762,8 +922,10 @@ def main():
     parser.add_argument('--weight-decay', type=float, default=1e-4)
     parser.add_argument('--d-model', type=int, default=MODEL_CONFIG['d_model'],
                         help='Embedding and latent width; must be positive and divisible by n-heads.')
-    parser.add_argument('--n-heads', type=int, default=MODEL_CONFIG['n_heads'],
-                        help='Number of attention heads; must be positive and divide d-model (default: 4).')
+    parser.add_argument('--n-heads', type=int,
+                        help='Number of attention heads; must divide d-model (default: 4); adds _AH<count> when specified.')
+    parser.add_argument('--n-layers', type=int, default=argparse.SUPPRESS,
+                        help='Number of Transformer layers (default: 4); adds _L<count> to the prefix when specified.')
     parser.add_argument('--dropout', type=float, default=0.1)
     parser.add_argument('--use-fixed-positioning', action='store_true',
                         help='Use fixed normalized coordinates with a trainable linear projection '
@@ -771,6 +933,12 @@ def main():
     parser.add_argument('--log-every', type=int, default=250,
                         help='Report training progress every this many batches.')
     args = parser.parse_args()
+    specified_seed = args.seed
+    if args.seed is None:
+        args.seed = SEED
+    n_heads_specified = args.n_heads is not None
+    if not n_heads_specified:
+        args.n_heads = MODEL_CONFIG['n_heads']
 
     # Reject invalid settings before opening data files or creating run outputs.
     if not args.prefix or any(
@@ -781,12 +949,18 @@ def main():
     if args.d_model % args.n_heads != 0:
         parser.error(f'--d-model ({args.d_model}) must be divisible by --n-heads '
                      f'({args.n_heads}): d_model % n_heads must equal 0.')
+    if getattr(args, 'n_layers', MODEL_CONFIG['n_layers']) < 1:
+        parser.error('--n-layers must be a positive integer.')
     if min(args.epochs, args.patience, args.batch_size, args.log_every) < 1:
         parser.error('Epochs, patience, batch size, and log frequency must be positive.')
     if not np.isfinite(args.learning_rate) or args.learning_rate <= 0:
         parser.error('Learning rate must be finite and positive.')
     if not np.isfinite(args.weight_decay) or args.weight_decay < 0 or not 0 <= args.dropout < 1:
         parser.error('Weight decay must be finite and nonnegative; dropout must be in [0, 1).')
+    validate_lr_arguments(parser, args)
+    args.prefix = layer_run_prefix(args.prefix, args, args.n_heads if n_heads_specified else None)
+    args.prefix = seed_run_prefix(args.prefix, specified_seed)
+    args.prefix = lr_run_prefix(args.prefix, args)
 
     # Keep functional checks short and place default smoke artifacts separately.
     if args.smoke_test:

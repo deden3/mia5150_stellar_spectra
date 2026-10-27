@@ -1,0 +1,41 @@
+{
+  "epochs": 200,
+  "batch_size": 128,
+  "seed": 42,
+  "learning_rate": 0.0003,
+  "weight_decay": 0.0001,
+  "patience": 15,
+  "dropout_rate": 0.1,
+  "loss_weights": {
+    "Teff": 1.0,
+    "FeH": 1.0,
+    "logg": 1.0
+  },
+  "loss_weight_normalization": "divide by sum of weights",
+  "checkpoint_metric": "validation_unweighted_standardized_MSE",
+  "scheduler": {
+    "name": "ReduceLROnPlateau",
+    "mode": "min",
+    "factor": 0.5,
+    "patience": 5,
+    "threshold": 0.0,
+    "min_lr": 1e-05
+  },
+  "architecture": [
+    4000,
+    512,
+    256,
+    128,
+    3
+  ],
+  "device": "cuda",
+  "torch_version": "2.14.1+cu130",
+  "normalization": "per-spectrum median only",
+  "input_standardization": {
+    "enabled": false,
+    "fit_split": "train",
+    "ddof": 0,
+    "min_std": 1e-06,
+    "near_constant_scale": 1.0
+  }
+}

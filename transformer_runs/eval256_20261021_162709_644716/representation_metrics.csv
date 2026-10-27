@@ -1,0 +1,53 @@
+kind,method,split,target,unit,metric,value
+latent,trained,train,all,,mean_dimension_variance,0.07128194857441827
+latent,trained,train,all,,near_constant_dimensions,0
+latent,trained,train,all,,effective_rank,4.069131086848171
+latent,trained,train,all,,first_two_explained_variance_fraction,0.7237855211519023
+latent,random,train,all,,mean_dimension_variance,0.0010511835280925953
+latent,random,train,all,,near_constant_dimensions,0
+latent,random,train,all,,effective_rank,1.4418465560009912
+latent,random,train,all,,first_two_explained_variance_fraction,0.998224032678047
+probe,trained,validation,Teff,K,MAE,110.23795091716465
+probe,trained,validation,Teff,K,RMSE,165.0279629128786
+probe,trained,validation,Teff,,R2,0.955697991317607
+probe,trained,validation,FeH,dex,MAE,0.21294930821866964
+probe,trained,validation,FeH,dex,RMSE,0.3404658595003579
+probe,trained,validation,FeH,,R2,0.7165652567033549
+probe,trained,validation,logg,dex,MAE,0.2611075605501516
+probe,trained,validation,logg,dex,RMSE,0.3794598153793991
+probe,trained,validation,logg,,R2,0.593220387758229
+probe,random,validation,Teff,K,MAE,222.34253292578944
+probe,random,validation,Teff,K,RMSE,326.87019456586336
+probe,random,validation,Teff,,R2,0.8261963137366362
+probe,random,validation,FeH,dex,MAE,0.42844155197009587
+probe,random,validation,FeH,dex,RMSE,0.5523388000536946
+probe,random,validation,FeH,,R2,0.2540374057699962
+probe,random,validation,logg,dex,MAE,0.399104842594372
+probe,random,validation,logg,dex,RMSE,0.5567807060494581
+probe,random,validation,logg,,R2,0.12421812956753642
+probe,trained,test,Teff,K,MAE,112.49229167601895
+probe,trained,test,Teff,K,RMSE,178.2386530575251
+probe,trained,test,Teff,,R2,0.9504316531353066
+probe,trained,test,FeH,dex,MAE,0.20871466182291806
+probe,trained,test,FeH,dex,RMSE,0.3028774650012295
+probe,trained,test,FeH,,R2,0.7769314445387442
+probe,trained,test,logg,dex,MAE,0.25584068112173225
+probe,trained,test,logg,dex,RMSE,0.3898018845312554
+probe,trained,test,logg,,R2,0.5840435461660063
+probe,random,test,Teff,K,MAE,225.36505654369907
+probe,random,test,Teff,K,RMSE,329.63343246039534
+probe,random,test,Teff,,R2,0.8304635216780897
+probe,random,test,FeH,dex,MAE,0.43590386755991833
+probe,random,test,FeH,dex,RMSE,0.5579180724606139
+probe,random,test,FeH,,R2,0.24308817406832817
+probe,random,test,logg,dex,MAE,0.40076434072534256
+probe,random,test,logg,dex,RMSE,0.5694939509765232
+probe,random,test,logg,,R2,0.11215280051238541
+reconstruction,autoencoder,validation,flux,normalized flux,MSE,0.0034397680040873196
+reconstruction,constant_flux_1,validation,flux,normalized flux,MSE,0.08054286723606353
+reconstruction,autoencoder,validation,flux,normalized flux,MAE,0.032656120288077566
+reconstruction,constant_flux_1,validation,flux,normalized flux,MAE,0.20646109788279166
+reconstruction,autoencoder,test,flux,normalized flux,MSE,0.0034702367428671205
+reconstruction,constant_flux_1,test,flux,normalized flux,MSE,0.08059082231611871
+reconstruction,autoencoder,test,flux,normalized flux,MAE,0.03237014219395756
+reconstruction,constant_flux_1,test,flux,normalized flux,MAE,0.20734246603923076

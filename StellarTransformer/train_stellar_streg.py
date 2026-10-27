@@ -19,9 +19,11 @@ from torch import nn
 from torch.utils.tensorboard import SummaryWriter
 
 from train_spectrum_autoencoder import (
-    MODEL_CONFIG, RUNS, TARGETS, UNITS, SpectrumEncoder, add_data_arguments,
-    choose_device, file_sha256, load_prepared_data, prepare_output,
-    regression_rows, save_csv, save_json, seed_everything, target_values,
+    LR_ARGUMENTS, MODEL_CONFIG, RUNS, SEED, TARGETS, UNITS, SpectrumEncoder, add_data_arguments,
+    add_lr_arguments, choose_device, file_sha256, layer_run_prefix, learning_rates, load_prepared_data,
+    lr_run_prefix, make_lr_scheduler, prepare_output, record_best_learning_rates,
+    regression_rows, save_csv, save_json, seed_everything, seed_run_prefix, step_lr_scheduler,
+    target_values, validate_lr_arguments,
 )
 from train_stellar_regression_head import (
     MLP_PREDICTION_LABEL, encoder_digest, evaluate_finetuned, find_mlp_run, make_regression_head,
@@ -219,7 +221,8 @@ def train(args):
     mlp_run = find_mlp_run(data, args.mlp_run)
     model_config = {
         **MODEL_CONFIG, 'd_model': args.d_model, 'latent_dim': args.d_model,
-        'n_heads': args.n_heads, 'n_layers': 4, 'dim_feedforward': 4 * args.d_model,
+        'n_heads': args.n_heads, 'n_layers': getattr(args, 'n_layers', 4),
+        'dim_feedforward': 4 * args.d_model,
         'dropout': args.dropout, 'use_fixed_positioning': args.use_fixed_positioning,
         'patch_size': args.patch_size, 'num_cls_tokens': 3 if args.three_clss else 1,
     }
@@ -248,7 +251,8 @@ def train(args):
                        else 'best_supervised_transformer.pt')
     checkpoint_path = output / checkpoint_name
     settings = {key: str(value) if isinstance(value, Path) else value
-                for key, value in vars(args).items()}
+                for key, value in vars(args).items()
+                if args.lr_scheduler == 'plateau' or key not in LR_ARGUMENTS}
     config = {
         'method': method, 'initialization': 'random; joint supervised training',
         'model_config': model_config, 'training_config': settings,
@@ -269,12 +273,16 @@ def train(args):
     }
     if args.three_clss:
         config['cls_target_mapping'] = {str(i): target for i, target in enumerate(TARGETS)}
+    scheduler = make_lr_scheduler(
+        optimizer, args, config, ['model'], 'validation_standardized_MSE',
+    )
     save_json(output / 'regression_config.json', config)
     history, best_loss, waiting = [], float('inf'), 0
     print(f'TensorBoard: tensorboard --logdir "{RUNS}"', flush=True)
     with SummaryWriter(str(output / 'tensorboard')) as writer:
         writer.add_text('configuration', json.dumps(config, indent=2))
         for epoch in range(1, args.epochs + 1):
+            epoch_rates = learning_rates(optimizer) if scheduler is not None else None
             epoch_started = perf_counter()
             # Reuse the joint AMP/clipping loop; neither component is pretrained.
             train_loss, successful_steps = train_finetune_epoch(
@@ -302,7 +310,8 @@ def train(args):
                 'successful_steps': successful_steps, 'skipped_steps': steps - successful_steps,
             }
             history.append(row)
-            save_csv(output / 'training_history.csv', history)
+            if scheduler is None:
+                save_csv(output / 'training_history.csv', history)
             for tag, value in {
                 'loss/train_standardized_MSE': train_loss,
                 'loss/validation_standardized_MSE': validation_loss,
@@ -316,6 +325,8 @@ def train(args):
                   f'validation MSE={validation_loss:.6g}, skipped steps={steps - successful_steps}', flush=True)
             if validation_loss < best_loss:
                 best_loss, waiting = validation_loss, 0
+                if scheduler is not None:
+                    record_best_learning_rates(config, epoch_rates)
                 torch.save({
                     'format_version': 1, 'method': method,
                     'encoder_state': model.encoder.state_dict(),
@@ -332,13 +343,18 @@ def train(args):
                 }, checkpoint_path)
             else:
                 waiting += 1
+            if scheduler is not None:
+                step_lr_scheduler(scheduler, validation_loss, epoch_rates, config, row,
+                                  writer, epoch, log_current=False)
+                save_csv(output / 'training_history.csv', history)
+                save_json(output / 'regression_config.json', config)
             writer.flush()
             if waiting >= args.patience:
                 print('Early stopping: validation loss has stopped improving.', flush=True)
                 break
 
         # Test rows enter evaluation only after validation-based model selection.
-        del optimizer, components, model
+        del scheduler, optimizer, components, model
         model, best = load_supervised_model(checkpoint_path, device)
         _, restored = checked_evaluation(model, validation_loader, device)
         np.testing.assert_allclose(restored, best['validation_predictions'].numpy(), rtol=1e-4, atol=1e-5)
@@ -391,6 +407,7 @@ def train(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_data_arguments(parser)
+    parser.set_defaults(seed=None)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--prefix', help='Run prefix; defaults to tfr_streg, tfr_streg_3heads, or tfr_streg_3cls_3heads.')
     parser.add_argument('--3MLPs', '--three-mlps', dest='three_mlps', action='store_true',
@@ -400,18 +417,28 @@ def main():
     parser.add_argument('--epochs', type=int, default=100)
     parser.add_argument('--patience', type=int, default=10)
     parser.add_argument('--learning-rate', type=float, default=1e-4)
+    add_lr_arguments(parser)
     parser.add_argument('--weight-decay', type=float, default=1e-4)
     parser.add_argument('--max-grad-norm', type=float, default=1.0)
     parser.add_argument('--patch-size', type=int, default=1,
                         help='Number of consecutive spectral bins per Transformer token (default: 1).')
     parser.add_argument('--d-model', type=int, default=128)
-    parser.add_argument('--n-heads', type=int, default=4)
+    parser.add_argument('--n-heads', type=int,
+                        help='Number of attention heads (default: 4); adds _AH<count> when specified.')
+    parser.add_argument('--n-layers', type=int, default=argparse.SUPPRESS,
+                        help='Number of Transformer layers (default: 4); adds _L<count> to the prefix when specified.')
     parser.add_argument('--dropout', type=float, default=0.1)
     parser.add_argument('--use-fixed-positioning', action='store_true')
     parser.add_argument('--log-every', type=int, default=250,
                         help='Print training progress every this many batches.')
     parser.add_argument('--mlp-run', type=Path)
     args = parser.parse_args()
+    specified_seed = args.seed
+    if args.seed is None:
+        args.seed = SEED
+    n_heads_specified = args.n_heads is not None
+    if not n_heads_specified:
+        args.n_heads = 4
     if args.three_clss:
         args.three_mlps = True
     if args.prefix is None:
@@ -424,6 +451,8 @@ def main():
                      f'({MODEL_CONFIG["input_dim"]}) exactly.')
     if args.d_model <= 0 or args.n_heads <= 0 or args.d_model % args.n_heads != 0:
         parser.error('d_model and n_heads must be positive, and d_model % n_heads must equal 0.')
+    if getattr(args, 'n_layers', 4) < 1:
+        parser.error('--n-layers must be a positive integer.')
     if min(args.epochs, args.patience, args.batch_size, args.log_every) < 1:
         parser.error('Epochs, patience, batch size, and log frequency must be positive.')
     if not np.isfinite(args.learning_rate) or args.learning_rate <= 0:
@@ -434,6 +463,10 @@ def main():
         parser.error('Weight decay must be finite and nonnegative; dropout must be in [0, 1).')
     if not args.prefix or any(not (c.isalnum() or c in '_-') for c in args.prefix):
         parser.error('Prefix must contain only letters, numbers, underscores, or hyphens.')
+    validate_lr_arguments(parser, args)
+    args.prefix = layer_run_prefix(args.prefix, args, args.n_heads if n_heads_specified else None)
+    args.prefix = seed_run_prefix(args.prefix, specified_seed)
+    args.prefix = lr_run_prefix(args.prefix, args)
     if args.smoke_test:
         args.epochs = min(args.epochs, 2)
     if args.output is None:
