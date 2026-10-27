@@ -52,6 +52,10 @@ class Config:
     lora_lr: float = 2e-4
     weight_decay: float = 0.01
     warmup_frac: float = 0.05
+    lr_schedule: str = "cosine"          # "cosine" (fixed length) or "plateau" (ReduceLROnPlateau, as in the MLP)
+    plateau_factor: float = 0.5          # plateau: multiply the LR by this when val MSE stalls
+    plateau_patience: int = 2            # plateau: cut the LR on the (n+1)-th epoch in a row without improvement
+    min_lr: float = 1e-5                 # plateau: floor for the LR
     grad_clip: float = 1.0
     patience: int = 3                    # early stopping on validation MSE
     max_train_samples: int | None = None
@@ -220,9 +224,23 @@ def train(cfg: Config, data: dict | None = None, model: SpectraLLM | None = None
     val_ids = data["splits"]["validation"]
     steps_per_epoch = math.ceil(len(train_ids) / cfg.batch_size)
 
+    if cfg.lr_schedule not in ("cosine", "plateau"):
+        raise ValueError(f"unknown lr_schedule: {cfg.lr_schedule}")
+    plateau = cfg.lr_schedule == "plateau"
+    if plateau and cfg.patience <= cfg.plateau_patience + 1:
+        print("warning: patience <= plateau_patience, early stopping fires before the LR is ever reduced")
+
     opt = make_optimizer(model, cfg)
-    sched_steps = steps_per_epoch * cfg.epochs  # length of the cosine schedule
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, cosine_lambda(sched_steps, cfg.warmup_frac))
+    sched_steps = steps_per_epoch * cfg.epochs  # length of the cosine schedule / plateau warm-up base
+    warm = max(1, int(sched_steps * cfg.warmup_frac))
+    if plateau:
+        # Linear warm-up over the first `warm` steps (set by hand in the loop), then the LR
+        # only changes when validation MSE stops improving.
+        sched = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            opt, mode="min", factor=cfg.plateau_factor, patience=cfg.plateau_patience,
+            threshold=0.0, min_lr=cfg.min_lr)
+    else:
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, cosine_lambda(sched_steps, cfg.warmup_frac))
     scaler = torch.amp.GradScaler(device.type, enabled=use_amp)
     loss_fn = nn.MSELoss()
 
@@ -233,7 +251,15 @@ def train(cfg: Config, data: dict | None = None, model: SpectraLLM | None = None
         model.load_state_dict(ck["trainable"], strict=False)
         opt.load_state_dict(ck["opt"]); scaler.load_state_dict(ck["scaler"])
         history, best, bad, start_epoch = ck["history"], ck["best"], ck["bad"], ck["epoch"] + 1
-        if ck.get("epochs_total") == cfg.epochs:
+        if ck.get("lr_schedule", "cosine") != cfg.lr_schedule:
+            raise ValueError(f"{out} was trained with lr_schedule={ck.get('lr_schedule', 'cosine')!r}; "
+                             "use a new run_name to switch schedules")
+        if plateau:
+            # No fixed length: the plateau state and the current LR (in opt) carry over as-is.
+            sched.load_state_dict(ck["sched"])
+            warm = ck.get("warm", warm)
+            print(f"resumed from epoch {ck['epoch']} (lr {opt.param_groups[0]['lr']:.3g})")
+        elif ck.get("epochs_total") == cfg.epochs:
             # Interrupted run with the same plan: continue the same LR schedule.
             sched_steps = ck["sched_steps"]
             sched = torch.optim.lr_scheduler.LambdaLR(opt, cosine_lambda(sched_steps, cfg.warmup_frac))
@@ -269,6 +295,10 @@ def train(cfg: Config, data: dict | None = None, model: SpectraLLM | None = None
             perm = train_ids_t[torch.randperm(len(train_ids_t), device=device)]
             t_ep, run_loss, n_seen = time.time(), 0.0, 0
             for step in range(steps_per_epoch):
+                gstep = (epoch - 1) * steps_per_epoch + step
+                if plateau and gstep < warm:
+                    for g, lr in zip(opt.param_groups, [cfg.lr, cfg.lora_lr]):
+                        g["lr"] = lr * (gstep + 1) / warm
                 idx = perm[step * cfg.batch_size:(step + 1) * cfg.batch_size]
                 xb, yb, mb = X[idx], Ys[idx], None
                 if cfg.train_mask_frac > 0:
@@ -283,7 +313,8 @@ def train(cfg: Config, data: dict | None = None, model: SpectraLLM | None = None
                 torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], cfg.grad_clip)
                 scaler.step(opt)
                 scaler.update()
-                sched.step()
+                if not plateau:
+                    sched.step()
                 run_loss += loss.item() * len(idx)
                 n_seen += len(idx)
                 if writer is not None:
@@ -302,8 +333,9 @@ def train(cfg: Config, data: dict | None = None, model: SpectraLLM | None = None
             val_scaled = (val_pred - data["y_mean"]) / data["y_scale"]
             val_mse = float(((val_scaled - (data["y"][val_ids] - data["y_mean"]) / data["y_scale"]) ** 2).mean())
             met = regression_metrics(val_pred, data["y"][val_ids])
+            lr_now = opt.param_groups[0]["lr"]
             rec = dict(epoch=epoch, train_mse=run_loss / n_seen, val_mse=val_mse,
-                       epoch_min=(time.time() - t_ep) / 60,
+                       epoch_min=(time.time() - t_ep) / 60, lr=lr_now,
                        **{f"val_MAE_{t}": met[t]["MAE"] for t in TARGETS})
             history.append(rec)
             if writer is not None:
@@ -313,7 +345,11 @@ def train(cfg: Config, data: dict | None = None, model: SpectraLLM | None = None
                 writer.flush()
             print(f"epoch {epoch}: train MSE {rec['train_mse']:.4f} | val MSE {val_mse:.4f} | "
                   + " | ".join(f"{t} {met[t]['MAE']:.4g} {u}" for t, u in zip(TARGETS, UNITS))
-                  + f" | {rec['epoch_min']:.1f} min")
+                  + f" | lr {lr_now:.2g} | {rec['epoch_min']:.1f} min")
+            if plateau and epoch * steps_per_epoch >= warm:
+                sched.step(val_mse)
+                if opt.param_groups[0]["lr"] < lr_now:
+                    print(f"  val MSE stalled for {cfg.plateau_patience + 1} epochs: lr -> {opt.param_groups[0]['lr']:.2g}")
 
             if val_mse < best:
                 best, bad = val_mse, 0
@@ -325,7 +361,7 @@ def train(cfg: Config, data: dict | None = None, model: SpectraLLM | None = None
             torch.save({"trainable": model.trainable_state_dict(), "opt": opt.state_dict(),
                         "sched": sched.state_dict(), "scaler": scaler.state_dict(), "history": history,
                         "best": best, "bad": bad, "epoch": epoch, "epochs_total": cfg.epochs,
-                        "sched_steps": sched_steps}, last_ckpt)
+                        "sched_steps": sched_steps, "lr_schedule": cfg.lr_schedule, "warm": warm}, last_ckpt)
             (out / "history.json").write_text(json.dumps(history, indent=2))
             if bad >= cfg.patience:
                 print(f"early stopping at epoch {epoch}")
