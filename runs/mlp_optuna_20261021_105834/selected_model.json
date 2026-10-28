@@ -1,0 +1,16 @@
+{
+  "source_run": "mlp_optuna_20261021_105834",
+  "trial": 14,
+  "best_epoch": 104,
+  "best_validation_MSE": 0.07288174331188202,
+  "checkpoint_sha256": "f8555ed3eecdab103956a8b503dc4ddbfe8a66cb491db83742ecfb2584c4c42c",
+  "data_sha256": {
+    "X_mlp.npy": "e430c823b9acfa7afda4d8f3be66f2ab636012f3e85bb1945dd9dbd431ef2973",
+    "y_mlp.npy": "bb38a851d61c8d5dfb6522c64a9b82dfe9ace81e97f5a3eb4d93d00723276846",
+    "mlp_splits.npz": "8a6b63ac8433896db3c6fe3a7bde7655876e75d9fbcfb604c2347c9cdb969ed9",
+    "mlp_scalers.npz": "83b329ae6fad8642fd66db725925fe8115a98c2922226e81cbe204b8b732aae9"
+  },
+  "selection_metric": "validation_unweighted_standardized_MSE",
+  "test_logg_R2": 0.8600916150903755,
+  "description": "Single branched MLP; saved validation-selected weights, no ensemble."
+}

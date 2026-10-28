@@ -24,14 +24,14 @@ from torch.utils.data import DataLoader, TensorDataset
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from Proposal_Code.mlp import TARGETS, make_model, quality_rows
+from Proposal_Code.mlp import TARGETS, SELECTED_RUN, quality_rows as mlp_quality_rows
 
 sys.path.insert(0, str(ROOT / 'StellarTransformer'))
 from train_stellar_streg import load_supervised_model
 from train_spectrum_autoencoder import autocast_context
 
 
-REFERENCE_RUN = ROOT / 'runs' / 'mlp_20261017_155835_434951'
+REFERENCE_RUN = SELECTED_RUN
 DATA = ROOT / 'Data' / 'stellar_data'
 OUT = ROOT / 'StellarStability'
 TRANSFORMER_RUN = ROOT / 'transformer_runs' / 'tfr_streg_3cls_3heads_p50_alr_20261024_131603_371438'
@@ -69,16 +69,55 @@ def load_test_set(data_dir, split_file):
     return X_test, actual, ids
 
 
+def quality_rows(actual, predicted, method):
+    return [dict(row, method=method) for row in mlp_quality_rows(actual, predicted)]
+
+
+def checkpoint_mlp(config):
+    """Reconstruct saved MLP layouts for comparison, including historical models."""
+    layout = config.get('architecture')
+    architecture = config.get('architecture_name',
+                              'branched' if isinstance(layout, dict) else 'shared')
+    if isinstance(layout, str):
+        architecture = layout
+    sizes = config.get('hidden_sizes')
+    if sizes is None:
+        sizes = (layout[1:-1] if isinstance(layout, list) else
+                 [*layout['shared'][1:], layout['heads'][TARGETS[0]][-2]]
+                 if isinstance(layout, dict) else [512, 256, 128])
+    activation = {'relu': torch.nn.ReLU, 'gelu': torch.nn.GELU, 'silu': torch.nn.SiLU}[
+        config.get('activation', 'relu')]
+    normalization = {'batch': torch.nn.BatchNorm1d, 'layer': torch.nn.LayerNorm}[
+        config.get('normalization_layer', 'batch')]
+    def block(inputs, outputs):
+        return [torch.nn.Linear(inputs, outputs), normalization(outputs), activation(),
+                torch.nn.Dropout(config.get('dropout_rate', 0.1))]
+    first, second, third = sizes
+    if architecture == 'shared':
+        return torch.nn.Sequential(*block(4000, first), *block(first, second),
+                                   *block(second, third), torch.nn.Linear(third, 3))
+    if architecture != 'branched':
+        raise ValueError(f'Unsupported saved MLP architecture: {architecture}')
+    class BranchedCheckpoint(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.shared = torch.nn.Sequential(*block(4000, first), *block(first, second))
+            self.heads = torch.nn.ModuleDict({name: torch.nn.Sequential(
+                *block(second, third), torch.nn.Linear(third, 1)) for name in TARGETS})
+
+        def forward(self, inputs):
+            features = self.shared(inputs)
+            return torch.cat([self.heads[name](features) for name in TARGETS], dim=1)
+    return BranchedCheckpoint()
+
+
 def load_frozen_mlp(checkpoint_file, device):
     """Restore the training architecture and saved scalers without fitting."""
     checkpoint = torch.load(checkpoint_file, map_location='cpu', weights_only=True)
     if checkpoint['target_names'] != TARGETS:
         raise ValueError('Checkpoint target order must be Teff, FeH, logg.')
     config = checkpoint['config']
-    architecture = config.get('architecture_name', 'shared')
-    if isinstance(config.get('architecture'), str):
-        architecture = config['architecture']
-    model = make_model(architecture, config.get('dropout_rate', 0.1))
+    model = checkpoint_mlp(config)
     model.load_state_dict(checkpoint['model_state'], strict=True)
     model.requires_grad_(False)
     model.to(device).eval()
