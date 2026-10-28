@@ -1,0 +1,63 @@
+{
+  "source_run": "mlp_depth_20261027_221328",
+  "trial": 45,
+  "best_epoch": 77,
+  "checkpoint_sha256": "1e7d6524767845b7a8eb4326e3732aa2b51cfa451196c10895efa0830c059e35",
+  "source_checkpoint_sha256": "43836cd35eba5dff9d2b5f1150262ca472f996506e258343f5b00811674fb6a1",
+  "data_sha256": {
+    "X_mlp.npy": "e430c823b9acfa7afda4d8f3be66f2ab636012f3e85bb1945dd9dbd431ef2973",
+    "y_mlp.npy": "bb38a851d61c8d5dfb6522c64a9b82dfe9ace81e97f5a3eb4d93d00723276846",
+    "mlp_splits.npz": "8a6b63ac8433896db3c6fe3a7bde7655876e75d9fbcfb604c2347c9cdb969ed9",
+    "mlp_scalers.npz": "83b329ae6fad8642fd66db725925fe8115a98c2922226e81cbe204b8b732aae9"
+  },
+  "selection_metric": "validation_logg_standardized_MSE",
+  "best_validation_logg_MSE": 0.14437172442336085,
+  "test_logg_R2": 0.8621047762144795,
+  "source_config": {
+    "parameters": {
+      "shared_sizes": [
+        768,
+        1024,
+        384
+      ],
+      "branch_sizes": [
+        256,
+        256
+      ],
+      "dropout": 0.15886831078700622,
+      "learning_rate": 0.0018969716240691847,
+      "weight_decay": 7.254659432618137e-05
+    },
+    "seed": 42,
+    "epochs": 200,
+    "patience": 20,
+    "batch_size": 128,
+    "threads": 4,
+    "target_names": [
+      "Teff",
+      "FeH",
+      "logg"
+    ],
+    "activation": "gelu",
+    "normalization": "batch",
+    "input_normalization": "per-spectrum median only",
+    "loss_weights": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "checkpoint_metric": "validation_logg_standardized_MSE",
+    "scheduler": {
+      "mode": "min",
+      "factor": 0.5,
+      "patience": 8,
+      "threshold": 0.0,
+      "min_lr": 1e-06
+    },
+    "min_validation_r2": {
+      "Teff": 0.9827686796760813,
+      "FeH": 0.9429638441854021
+    }
+  },
+  "description": "Single depth-search winner. Original model weights and target scalers unchanged; metadata adapted to the fixed training script."
+}

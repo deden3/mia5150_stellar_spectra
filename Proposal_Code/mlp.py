@@ -1,4 +1,4 @@
-"""Train the selected single MLP (Optuna trial 14) and evaluate its best checkpoint."""
+"""Train the selected single MLP (Optuna depth trial 45) and evaluate its best checkpoint."""
 
 import argparse
 import csv
@@ -18,21 +18,23 @@ from torch.utils.tensorboard import SummaryWriter
 ROOT = Path(__file__).resolve().parent
 LOCALROOT = ROOT.parent
 DATA = LOCALROOT / 'Data' / 'stellar_data'
-SELECTED_RUN = LOCALROOT / 'runs' / 'mlp_optuna_20261021_105834'
+SELECTED_RUN = LOCALROOT / 'runs' / 'mlp_depth_selected_20261028'
 SELECTED_CHECKPOINT = SELECTED_RUN / 'best_model.pt'
 TARGETS = ['Teff', 'FeH', 'logg']
 UNITS = ['K', 'dex', 'dex']
 
-# Exact settings of the single model with recorded test logg R² 0.860091615.
+# Exact settings of the single model with recorded test logg R² 0.862104776.
 EPOCHS = 200
 SEED = 42
 BATCH_SIZE = 128
-LEARNING_RATE = 0.0010036828016210776
-WEIGHT_DECAY = 3.688060509157772e-05
+LEARNING_RATE = 0.0018969716240691847
+WEIGHT_DECAY = 7.254659432618137e-05
 PATIENCE = 20
-DROPOUT_RATE = 0.13539198821288517
-HIDDEN_SIZES = (768, 256, 128)
-CPU_THREADS = 2
+DROPOUT_RATE = 0.15886831078700622
+SHARED_HIDDEN_SIZES = (768, 1024, 384)
+BRANCH_HIDDEN_SIZES = (256, 256)
+MIN_VALIDATION_R2 = {'Teff': 0.9827686796760813, 'FeH': 0.9429638441854021}
+CPU_THREADS = 4
 SCHEDULER = dict(mode='min', factor=0.5, patience=8, threshold=0.0, min_lr=1e-6)
 
 
@@ -46,10 +48,16 @@ class BranchedMLP(nn.Module):
 
     def __init__(self):
         super().__init__()
-        first, second, third = HIDDEN_SIZES
-        self.shared = nn.Sequential(*hidden_block(4000, first), *hidden_block(first, second))
+        def layers(start, sizes):
+            blocks = []
+            for size in sizes:
+                blocks.extend(hidden_block(start, size))
+                start = size
+            return blocks
+        self.shared = nn.Sequential(*layers(4000, SHARED_HIDDEN_SIZES))
         self.heads = nn.ModuleDict({name: nn.Sequential(
-            *hidden_block(second, third), nn.Linear(third, 1)) for name in TARGETS})
+            *layers(SHARED_HIDDEN_SIZES[-1], BRANCH_HIDDEN_SIZES),
+            nn.Linear(BRANCH_HIDDEN_SIZES[-1], 1)) for name in TARGETS})
 
     def forward(self, inputs):
         features = self.shared(inputs)
@@ -64,14 +72,17 @@ def build_config(epochs=EPOCHS, device='cpu'):
     return {
         'epochs': epochs, 'batch_size': BATCH_SIZE, 'seed': SEED,
         'learning_rate': LEARNING_RATE, 'weight_decay': WEIGHT_DECAY, 'patience': PATIENCE,
-        'architecture_name': 'branched', 'hidden_sizes': list(HIDDEN_SIZES),
+        'architecture_name': 'branched', 'shared_hidden_sizes': list(SHARED_HIDDEN_SIZES),
+        'branch_hidden_sizes': list(BRANCH_HIDDEN_SIZES),
         'activation': 'gelu', 'normalization_layer': 'batch', 'dropout_rate': DROPOUT_RATE,
         'loss_weights': dict.fromkeys(TARGETS, 1.0),
         'loss_weight_normalization': 'divide by sum of weights',
-        'checkpoint_metric': 'validation_unweighted_standardized_MSE',
+        'checkpoint_metric': 'validation_logg_standardized_MSE',
+        'checkpoint_selection': 'minimize (sum positive R2 floor violations, logg MSE)',
+        'min_validation_r2': MIN_VALIDATION_R2.copy(),
         'scheduler': {'name': 'ReduceLROnPlateau', **SCHEDULER},
-        'architecture': {'type': 'branched_mlp', 'shared': [4000, *HIDDEN_SIZES[:2]],
-                         'heads': {name: [HIDDEN_SIZES[1], HIDDEN_SIZES[2], 1] for name in TARGETS},
+        'architecture': {'type': 'branched_mlp', 'shared': [4000, *SHARED_HIDDEN_SIZES],
+                         'heads': {name: [SHARED_HIDDEN_SIZES[-1], *BRANCH_HIDDEN_SIZES, 1] for name in TARGETS},
                          'hidden_block': ['Linear', 'BatchNorm1d', 'GELU', 'Dropout'],
                          'output_activation': 'linear', 'output_order': TARGETS},
         'device': str(device), 'cpu_threads': CPU_THREADS, 'torch_version': str(torch.__version__),
@@ -182,13 +193,11 @@ def train(epochs=EPOCHS, requested_device='cpu', run_dir=None):
     model = make_model().to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, **SCHEDULER)
-    # Preserve the selected run's equal-weight MSE calculation.
-    weights = torch.ones(3, dtype=torch.float32, device=device) / 3
     config = build_config(epochs, device)
     (run / 'config.json').write_text(json.dumps(config, indent=2))
     np.savez(run / 'split_ids.npz', **splits)
     x_mean, x_scale = np.zeros(4000), np.ones(4000)
-    history, best_loss, best_epoch, waiting = [], float('inf'), 0, 0
+    history, best_key, best_epoch, waiting = [], (float('inf'), float('inf')), 0, 0
     stop_reason = 'max_epochs'
     with SummaryWriter(str(run / 'tensorboard'), flush_secs=5) as writer:
         writer.add_text('configuration', json.dumps(config, indent=2))
@@ -199,7 +208,7 @@ def train(epochs=EPOCHS, requested_device='cpu', run_dir=None):
             for inputs, targets in loaders['train']:
                 inputs, targets = inputs.to(device), targets.to(device)
                 optimizer.zero_grad(set_to_none=True)
-                loss = ((model(inputs) - targets).square() * weights).sum(dim=1).mean()
+                loss = ((model(inputs) - targets).square() * (1 / 3)).sum(dim=1).mean()
                 if not torch.isfinite(loss):
                     raise ValueError('Nonfinite training loss')
                 loss.backward()
@@ -211,9 +220,17 @@ def train(epochs=EPOCHS, requested_device='cpu', run_dir=None):
             if not np.isfinite(validation_loss):
                 raise ValueError('Nonfinite validation loss')
             rows = quality_rows(y[splits['validation']].astype(np.float64), predictions * scale + mean)
-            scheduler.step(validation_loss)
+            # Match the search's physical-target precision and logg-only scheduler.
+            standardized_actual = (y[splits['validation']].astype(np.float64) - mean) / scale
+            logg_mse = float(np.mean((predictions - standardized_actual) ** 2, axis=0)[2])
+            metrics = {row['target']: row for row in rows}
+            violation = sum(max(0., floor - metrics[target]['R2'])
+                            for target, floor in MIN_VALIDATION_R2.items())
+            selection_key = (violation, logg_mse)
+            scheduler.step(logg_mse)
             history.append(dict(epoch=epoch, train_weighted_MSE=train_loss,
-                validation_MSE=validation_loss, learning_rate=epoch_lr,
+                validation_MSE=validation_loss, validation_logg_MSE=logg_mse,
+                constraint_violation=violation, learning_rate=epoch_lr,
                 next_learning_rate=optimizer.param_groups[0]['lr'],
                 **{f'validation_{metric}_{row["target"]}': row[metric]
                    for row in rows for metric in ['MAE', 'RMSE', 'R2']}))
@@ -229,8 +246,8 @@ def train(epochs=EPOCHS, requested_device='cpu', run_dir=None):
                 for metric in ['MAE', 'RMSE', 'R2']:
                     writer.add_scalar(f'validation_{metric}/{row["target"]}', row[metric], epoch)
             print(f'Epoch {epoch:3}: train={train_loss:.5f}, validation={validation_loss:.5f}, lr={epoch_lr:.6g}', flush=True)
-            if validation_loss < best_loss:
-                best_loss, best_epoch, waiting = validation_loss, epoch, 0
+            if selection_key < best_key:
+                best_key, best_epoch, waiting = selection_key, epoch, 0
                 torch.save(dict(model_state=model.state_dict(), epoch=epoch,
                     x_mean=torch.tensor(x_mean), x_scale=torch.tensor(x_scale),
                     y_mean=torch.tensor(mean), y_scale=torch.tensor(scale),
@@ -251,7 +268,7 @@ def train(epochs=EPOCHS, requested_device='cpu', run_dir=None):
     axis.legend()
     fig.savefig(run / 'learning_curve.png', dpi=160)
     plt.close(fig)
-    result = dict(run_dir=str(run.resolve()), best_validation_MSE=best_loss, best_epoch=best_epoch,
+    result = dict(run_dir=str(run.resolve()), best_validation_logg_MSE=best_key[1], constraint_violation=best_key[0], best_epoch=best_epoch,
                   epochs_completed=len(history), stop_reason=stop_reason, validation_metrics=history[best_epoch - 1])
     (run / 'result.json').write_text(json.dumps(result, indent=2))
     return result
@@ -263,7 +280,7 @@ def test_checkpoint(checkpoint_path, output, requested_device='cpu'):
     checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=True)
     # Reject other model configurations rather than silently changing the model.
     expected = build_config()
-    for key in ['architecture_name', 'hidden_sizes', 'activation', 'normalization_layer', 'dropout_rate',
+    for key in ['architecture_name', 'shared_hidden_sizes', 'branch_hidden_sizes', 'activation', 'normalization_layer', 'dropout_rate',
                 'input_standardization', 'loss_weights']:
         if checkpoint['config'][key] != expected[key]:
             raise ValueError(f'Checkpoint does not match the selected model: {key}')

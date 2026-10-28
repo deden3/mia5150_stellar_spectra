@@ -1,8 +1,8 @@
 # Train and use the selected MLP
 
 Follow the root [README](../README.md) to install dependencies and retrieve the
-prepared data with Git LFS. The selected checkpoint is Optuna trial 14, epoch
-104, with recorded test logg R² **0.8600916150903755**.
+prepared data with Git LFS. The selected checkpoint is Optuna depth-search trial 45, epoch
+77, with recorded test logg R² **0.8621047762144795**.
 
 ## Verify the saved result
 
@@ -15,7 +15,7 @@ From the project root:
 
 Verification loads the saved weights, checks their configuration and split,
 and recomputes the test metrics. The checkpoint, configuration, split IDs,
-metrics, and provenance are in `runs/mlp_optuna_20261021_105834`.
+metrics, and provenance are in `runs/mlp_depth_selected_20261028`.
 
 ## Train once
 
@@ -24,9 +24,11 @@ metrics, and provenance are in `runs/mlp_optuna_20261021_105834`.
 ```
 
 All model and optimizer settings are fixed to the selected configuration.
-The script defaults to CPU, two threads, seed 42, and at most 200 epochs.
-Early stopping restores the checkpoint with the lowest unweighted standardized
-validation MSE, then evaluates it on the test subset. Test predictions never
+The script defaults to CPU, four threads, seed 42, and at most 200 epochs.
+Checkpoint selection first minimizes violations of the fixed Teff/FeH validation
+R² floors, then minimizes standardized validation logg MSE. The scheduler also
+monitors logg MSE. Early stopping uses patience 20 and restores the selected
+checkpoint before evaluating it on the test subset. Test predictions never
 update model weights.
 
 Optional execution controls:
