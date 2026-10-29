@@ -1,0 +1,93 @@
+{
+  "epochs": 200,
+  "batch_size": 128,
+  "seed": 42,
+  "learning_rate": 0.0018969716240691847,
+  "weight_decay": 7.254659432618137e-05,
+  "patience": 20,
+  "architecture_name": "branched",
+  "shared_hidden_sizes": [
+    768,
+    1024,
+    384
+  ],
+  "branch_hidden_sizes": [
+    256,
+    256
+  ],
+  "activation": "gelu",
+  "normalization_layer": "batch",
+  "dropout_rate": 0.15886831078700622,
+  "loss_weights": {
+    "Teff": 1.0,
+    "FeH": 1.0,
+    "logg": 1.0
+  },
+  "loss_weight_normalization": "divide by sum of weights",
+  "checkpoint_metric": "validation_logg_standardized_MSE",
+  "checkpoint_selection": "minimize (sum positive R2 floor violations, logg MSE)",
+  "min_validation_r2": {
+    "Teff": 0.9827686796760813,
+    "FeH": 0.9429638441854021
+  },
+  "scheduler": {
+    "name": "ReduceLROnPlateau",
+    "mode": "min",
+    "factor": 0.5,
+    "patience": 8,
+    "threshold": 0.0,
+    "min_lr": 1e-06
+  },
+  "architecture": {
+    "type": "branched_mlp",
+    "shared": [
+      4000,
+      768,
+      1024,
+      384
+    ],
+    "heads": {
+      "Teff": [
+        384,
+        256,
+        256,
+        1
+      ],
+      "FeH": [
+        384,
+        256,
+        256,
+        1
+      ],
+      "logg": [
+        384,
+        256,
+        256,
+        1
+      ]
+    },
+    "hidden_block": [
+      "Linear",
+      "BatchNorm1d",
+      "GELU",
+      "Dropout"
+    ],
+    "output_activation": "linear",
+    "output_order": [
+      "Teff",
+      "FeH",
+      "logg"
+    ]
+  },
+  "device": "cpu",
+  "cpu_threads": 4,
+  "torch_version": "2.2.2",
+  "normalization": "per-spectrum median only",
+  "input_standardization": {
+    "enabled": false,
+    "fit_split": "train",
+    "ddof": 0,
+    "min_std": 1e-06,
+    "near_constant_scale": 1.0
+  }
+}

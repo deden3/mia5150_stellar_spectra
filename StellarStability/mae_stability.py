@@ -13,7 +13,10 @@ import json
 from pathlib import Path
 import sys
 import webbrowser
-import tkinter as tk
+try:
+    import tkinter as tk
+except ImportError:
+    tk = None
 from time import perf_counter
 
 import matplotlib.pyplot as plt
@@ -24,14 +27,12 @@ from torch.utils.data import DataLoader, TensorDataset
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from Proposal_Code.mlp import TARGETS, make_model, quality_rows
+from Proposal_Code.mlp import TARGETS, SELECTED_RUN, quality_rows as mlp_quality_rows
 
 sys.path.insert(0, str(ROOT / 'StellarTransformer'))
-from train_stellar_streg import load_supervised_model
-from train_spectrum_autoencoder import autocast_context
 
 
-REFERENCE_RUN = ROOT / 'runs' / 'mlp_20261017_155835_434951'
+REFERENCE_RUN = SELECTED_RUN
 DATA = ROOT / 'Data' / 'stellar_data'
 OUT = ROOT / 'StellarStability'
 TRANSFORMER_RUN = ROOT / 'transformer_runs' / 'tfr_streg_3cls_3heads_p50_alr_20261024_131603_371438'
@@ -69,23 +70,90 @@ def load_test_set(data_dir, split_file):
     return X_test, actual, ids
 
 
+def quality_rows(actual, predicted, method):
+    return [dict(row, method=method) for row in mlp_quality_rows(actual, predicted)]
+
+
+def checkpoint_mlp(config):
+    """Reconstruct saved MLP layouts for comparison, including historical models."""
+    if 'parameters' in config or 'shared_hidden_sizes' in config:
+        parameters = config.get('parameters') or dict(
+            shared_sizes=config['shared_hidden_sizes'], branch_sizes=config['branch_hidden_sizes'],
+            dropout=config['dropout_rate'])
+        def layers(start, sizes):
+            blocks = []
+            for size in sizes:
+                blocks.extend([torch.nn.Linear(start, size), torch.nn.BatchNorm1d(size),
+                               torch.nn.GELU(), torch.nn.Dropout(parameters['dropout'])])
+                start = size
+            return blocks
+        shared, branch = parameters['shared_sizes'], parameters['branch_sizes']
+        class DepthCheckpoint(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.shared = torch.nn.Sequential(*layers(4000, shared))
+                self.heads = torch.nn.ModuleDict({name: torch.nn.Sequential(
+                    *layers(shared[-1], branch),
+                    torch.nn.Linear(branch[-1] if branch else shared[-1], 1)) for name in TARGETS})
+
+            def forward(self, inputs):
+                features = self.shared(inputs)
+                return torch.cat([self.heads[name](features) for name in TARGETS], dim=1)
+        return DepthCheckpoint()
+    layout = config.get('architecture')
+    architecture = config.get('architecture_name',
+                              'branched' if isinstance(layout, dict) else 'shared')
+    if isinstance(layout, str):
+        architecture = layout
+    sizes = config.get('hidden_sizes')
+    if sizes is None:
+        sizes = (layout[1:-1] if isinstance(layout, list) else
+                 [*layout['shared'][1:], layout['heads'][TARGETS[0]][-2]]
+                 if isinstance(layout, dict) else [512, 256, 128])
+    activation = {'relu': torch.nn.ReLU, 'gelu': torch.nn.GELU, 'silu': torch.nn.SiLU}[
+        config.get('activation', 'relu')]
+    normalization = {'batch': torch.nn.BatchNorm1d, 'layer': torch.nn.LayerNorm}[
+        config.get('normalization_layer', 'batch')]
+    def block(inputs, outputs):
+        return [torch.nn.Linear(inputs, outputs), normalization(outputs), activation(),
+                torch.nn.Dropout(config.get('dropout_rate', 0.1))]
+    first, second, third = sizes
+    if architecture == 'shared':
+        return torch.nn.Sequential(*block(4000, first), *block(first, second),
+                                   *block(second, third), torch.nn.Linear(third, 3))
+    if architecture != 'branched':
+        raise ValueError(f'Unsupported saved MLP architecture: {architecture}')
+    class BranchedCheckpoint(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.shared = torch.nn.Sequential(*block(4000, first), *block(first, second))
+            self.heads = torch.nn.ModuleDict({name: torch.nn.Sequential(
+                *block(second, third), torch.nn.Linear(third, 1)) for name in TARGETS})
+
+        def forward(self, inputs):
+            features = self.shared(inputs)
+            return torch.cat([self.heads[name](features) for name in TARGETS], dim=1)
+    return BranchedCheckpoint()
+
+
 def load_frozen_mlp(checkpoint_file, device):
     """Restore the training architecture and saved scalers without fitting."""
     checkpoint = torch.load(checkpoint_file, map_location='cpu', weights_only=True)
-    if checkpoint['target_names'] != TARGETS:
+    if checkpoint.get('target_names', checkpoint['config'].get('target_names')) != TARGETS:
         raise ValueError('Checkpoint target order must be Teff, FeH, logg.')
     config = checkpoint['config']
-    architecture = config.get('architecture_name', 'shared')
-    if isinstance(config.get('architecture'), str):
-        architecture = config['architecture']
-    model = make_model(architecture, config.get('dropout_rate', 0.1))
+    model = checkpoint_mlp(config)
     model.load_state_dict(checkpoint['model_state'], strict=True)
     model.requires_grad_(False)
     model.to(device).eval()
     scalers = {}
     for name, shape in [('x_mean', (4000,)), ('x_scale', (4000,)),
                         ('y_mean', (3,)), ('y_scale', (3,))]:
-        values = checkpoint[name].cpu().numpy()
+        if name not in checkpoint and name.startswith('x_') and 'parameters' in config:
+            # Depth search consumes the prepared median-normalized flux directly.
+            values = np.zeros(shape, dtype=np.float32) if name == 'x_mean' else np.ones(shape, dtype=np.float32)
+        else:
+            values = checkpoint[name].cpu().numpy()
         if values.shape != shape or not np.isfinite(values).all():
             raise ValueError(f'Invalid checkpoint scaler: {name}')
         if name.endswith('scale') and np.any(values <= 0):
@@ -119,6 +187,7 @@ def predict_mlp(model, scalers, config, X_test, batch_size, device):
 
 def load_frozen_transformer(checkpoint_file, device, row_ids):
     """Require the STR checkpoint to use exactly the common ordered test split."""
+    from train_stellar_streg import load_supervised_model
     model, checkpoint = load_supervised_model(checkpoint_file, device)
     np.testing.assert_array_equal(
         checkpoint['split_ids']['test'].cpu().numpy(), row_ids,
@@ -137,6 +206,7 @@ def load_frozen_transformer(checkpoint_file, device, row_ids):
 
 def predict_transformer(model, mean, scale, X_test, batch_size, device):
     """Use STR training-time evaluation precision and saved target scaling."""
+    from train_spectrum_autoencoder import autocast_context
     predictions = []
     with torch.inference_mode():
         for start in range(0, len(X_test), batch_size):
@@ -463,7 +533,7 @@ def plot_contamination(rows, model_names, path, show=True):
             ax.text(0.03, 0.97, f'Sweep score: {scores[name, metric]:.3f}',
                     transform=ax.transAxes, va='top', fontsize=9,
                     bbox={'facecolor': 'white', 'alpha': 0.8, 'edgecolor': 'none'})
-            ax.legend(fontsize=9)
+            ax.legend(fontsize=9, loc='lower left' if metric == 'R2' else 'lower right')
     fig.suptitle('Cumulative outlier contamination: metric ratios to clean baselines', fontsize=14)
     fig.savefig(path, dpi=180)
     if show:
@@ -518,10 +588,12 @@ def main():
     args = parser.parse_args()
     if not args.no_show and not args.clean_only:
         try:
+            if tk is None:
+                raise RuntimeError('Tk is not installed')
             window = tk.Tk()
             window.withdraw()
             window.destroy()
-        except tk.TclError:
+        except ((RuntimeError, tk.TclError) if tk is not None else RuntimeError):
             print('Tk viewer unavailable; the graph will open in your browser.')
             plt.switch_backend('Agg')
         else:
