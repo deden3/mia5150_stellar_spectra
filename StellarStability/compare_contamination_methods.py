@@ -122,11 +122,11 @@ def summarize_fills(output, model_names, fills=FILLS, mask_pattern='random'):
 
 
 def load_predictors(row_ids, device, model_names=('MLP', 'Transformer'), actual=None,
-                    llm_backbone=None, llm_batch_size=16):
+                    llm_backbone=None, llm_batch_size=16, llm_checkpoint=None):
     checkpoints = {
         'MLP': stability.SELECTED_RUN / 'best_model.pt',
         'Transformer': stability.TRANSFORMER_RUN / 'best_supervised_transformer_3cls.pt',
-        'LLM': stability.LLM_RUN / 'best.pt',
+        'LLM': llm_checkpoint if llm_checkpoint is not None else stability.LLM_RUN / 'best.pt',
     }
     if 'MLP' in model_names:
         mlp, scalers, config = stability.load_frozen_mlp(checkpoints['MLP'], device)
@@ -223,6 +223,8 @@ def main():
                         default=['MLP', 'Transformer'])
     parser.add_argument('--device', choices=['cpu', 'cuda'], default='cpu')
     parser.add_argument('--llm-backbone', type=Path, help='Local Qwen backbone directory')
+    parser.add_argument('--llm-checkpoint', type=Path, default=stability.LLM_RUN / 'best.pt',
+                        help='Trained LLM checkpoint (default: qwen15b_frozen_p80_plateau_local/best.pt)')
     parser.add_argument('--llm-batch-size', type=int, default=16)
     args = parser.parse_args()
     if args.fills and args.experiment != 'fills':
@@ -247,7 +249,7 @@ def main():
         stability.DATA, stability.REFERENCE_RUN / 'split_ids.npz',
     )
     predictors, checkpoints = load_predictors(row_ids, device, args.models, actual,
-                                              args.llm_backbone, args.llm_batch_size)
+                                              args.llm_backbone, args.llm_batch_size, args.llm_checkpoint)
     metadata = {
         'status': 'running', 'seed': SEED, 'levels': levels, 'methods': methods,
         'experiment': args.experiment,
