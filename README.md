@@ -87,7 +87,7 @@ its saved test predictions (used to verify test IDs and targets):
 
 ```sh
 .venv-mlp/bin/python -m pip install -r requirements-stability.txt
-git lfs pull --include="Frozen LLM/runs_llm/qwen15b_frozen_p80/test_predictions.npz"
+git lfs pull --include="Frozen LLM/runs_llm/qwen15b_frozen_p80_plateau_local/test_predictions.npz"
 .venv-mlp/bin/python -c "from huggingface_hub import snapshot_download; snapshot_download('Qwen/Qwen2.5-1.5B-Instruct', revision='989aa7980e4cf806f80c7fef2b1adb7bc71aa306', local_dir='.venv-mlp/qwen-backbone', allow_patterns=['config.json', '*.safetensors'])"
 ```
 
@@ -180,4 +180,8 @@ Ratios measure degradation relative to each model's own baseline; also compare
 absolute errors. These one-seed, 0–30% scores are not directly comparable to the
 older 0–100% summaries. Model paths are defined in `mae_stability.py` and use the
 selected depth-search MLP, `tfr_streg_3cls_3heads_p50_alr_20261024_131603_371438`
-Transformer, and `Frozen LLM/runs_llm/qwen15b_frozen_p80` checkpoint.
+Transformer, and `Frozen LLM/runs_llm/qwen15b_frozen_p80_plateau_local` checkpoint.
+Use `--llm-checkpoint "Frozen LLM/runs_llm/<run>/best.pt"` to select a different
+LLM run, and fetch that run's `test_predictions.npz` with Git LFS. Both the older
+cosine-schedule and newer adaptive-learning-rate checkpoints are supported;
+learning-rate settings do not change inference.

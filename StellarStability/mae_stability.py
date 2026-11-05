@@ -224,6 +224,8 @@ def load_frozen_llm(checkpoint_file, backbone_path, device, row_ids, actual):
     """Restore local trained adapters and the cached pretrained backbone only."""
     sys.path.insert(0, str(ROOT / 'Frozen LLM'))
     from huggingface_hub import snapshot_download
+    # The adaptive-LR config also accepts older cosine checkpoints. Scheduler
+    # fields describe training only; model construction and weights are unchanged.
     from llm.train_alr import Config, build_model
 
     # Local project checkpoints contain NumPy scaler arrays serialized with pickle.
