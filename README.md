@@ -129,6 +129,38 @@ same masked positions. The default `--experiment contaminations` instead runs
 block outliers, zero masking, and Gaussian **replacement** over 0–100%; Gaussian
 replacement is not additive measurement noise.
 
+### Choose random pixels or Dmitri's blocks
+
+With `--experiment fills`, choose positions separately from replacement values:
+
+| Option | Positions affected |
+| --- | --- |
+| `--mask-pattern random` (default) | Random individual pixels, independently per spectrum |
+| `--mask-pattern blocks` | Dmitri's random five-pixel blocks, shared across all spectra |
+
+Either pattern accepts `--fills zero one interpolation outliers`, or any subset.
+Outliers are optional and are not included by default. They replace flux with the
+clean test-set per-wavelength mean plus or minus 3–10 population standard deviations;
+they do not add Gaussian noise. Replacement values are generated once and stay
+fixed as the mask grows. All selected fills and models share identical positions.
+
+For example, compare interpolation and outliers on Dmitri's block positions:
+
+```sh
+MPLBACKEND=Agg .venv-mlp/bin/python StellarStability/compare_contamination_methods.py \
+  --experiment fills --mask-pattern blocks --fills interpolation outliers \
+  --models MLP Transformer LLM --device cuda --llm-batch-size 16 \
+  --llm-backbone .venv-mlp/qwen-backbone \
+  --output StellarStability/block_fill_comparison
+```
+
+Use `--mask-pattern random` and a new output directory to repeat with individual
+pixels. Both patterns sweep 0–30% in 1% steps. `blocks` + `outliers` reproduces
+the original `block_outliers` inputs at matching percentages. Blocks can merge
+as masking increases; smaller pieces are used when a full block cannot fit.
+This is not targeted spectral-line masking. Comparing random pixels with blocks
+changes both gap structure and whether positions are shared across stars.
+
 ### Charts and scores
 
 - `interpolation/comparison.png`: **3 × 3 panels** for three models. Columns are

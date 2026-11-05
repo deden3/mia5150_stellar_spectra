@@ -1,7 +1,7 @@
 """Compare frozen MLP, Transformer, and LLM predictions under gradual contamination.
 
 Run: python StellarStability/compare_contamination_methods.py --output <new-folder>
-Add --experiment fills for the 0–30% random-mask filling comparison.
+Add --experiment fills for 0–30% filling comparisons with random pixels or blocks.
 """
 import argparse
 import csv
@@ -19,6 +19,7 @@ SEED = 42
 LEVELS = [0, 1, 2, *range(5, 101, 5)]
 METHODS = ['block_outliers', 'random_masking', 'gaussian_replacement']
 FILLS = ['zero', 'one', 'interpolation']
+FILL_CHOICES = [*FILLS, 'outliers']
 METRICS = ['MAE', 'RMSE', 'R2']
 
 
@@ -49,11 +50,31 @@ def make_plan(method, spectra, random_mask_steps):
     raise ValueError(f'Unknown method: {method}')
 
 
-def fill_masked(spectra, mask, method):
+def make_fill_plan(spectra, row_ids, pattern, with_outliers=False):
+    """Choose positions independently from replacement values, once per sweep."""
+    values = None
+    if with_outliers:
+        block_steps, values, _, _ = stability.make_contamination_plan(spectra, 5, SEED)
+    elif pattern == 'blocks':
+        block_steps = stability.make_block_steps(spectra.shape[1], 5, np.random.default_rng(SEED))
+    if pattern == 'random':
+        steps = random_steps(row_ids, spectra.shape[1])
+    elif pattern == 'blocks':
+        steps = np.broadcast_to(block_steps, spectra.shape)
+    else:
+        raise ValueError(f'Unknown mask pattern: {pattern}')
+    return steps, values
+
+
+def fill_masked(spectra, mask, method, outliers=None):
     """Fill from original spectra; interpolation uses only surviving pixel anchors."""
     filled = spectra.copy()
     if method in ('zero', 'one'):
         filled[mask] = 0.0 if method == 'zero' else 1.0
+    elif method == 'outliers':
+        if outliers is None or outliers.shape != spectra.shape:
+            raise ValueError('Outlier fill requires precomputed values matching spectra.shape')
+        filled[mask] = outliers[mask]
     elif method == 'interpolation':
         pixels = np.arange(spectra.shape[1])
         for original, result, missing in zip(spectra, filled, mask):
@@ -65,7 +86,7 @@ def fill_masked(spectra, mask, method):
     return filled
 
 
-def summarize_fills(output, model_names, fills=FILLS):
+def summarize_fills(output, model_names, fills=FILLS, mask_pattern='random'):
     """Save per-target sensitivity summaries and an absolute-MAE overlay."""
     fig, axes = stability.plt.subplots(3, len(model_names), figsize=(5.4 * len(model_names), 10),
                                       sharex=True, sharey='row', squeeze=False,
@@ -94,7 +115,7 @@ def summarize_fills(output, model_names, fills=FILLS):
                     ax.set_xlabel('Masked flux bins (%)')
                 ax.grid(alpha=0.25)
                 ax.legend()
-    fig.suptitle('Identical random masks: absolute MAE by filling method')
+    fig.suptitle(f'Identical {mask_pattern} masks: absolute MAE by filling method')
     fig.savefig(output / 'absolute_mae_comparison.png', dpi=180)
     stability.plt.close(fig)
     stability.save_rows(output / 'fill_summary.csv', summaries)
@@ -139,10 +160,10 @@ def write_json(path, value):
 
 
 def run_method(method, spectra, actual, predictors, clean, baseline, mask_steps, device, output,
-               levels=LEVELS):
+               levels=LEVELS, outliers=None, mask_pattern='random'):
     folder = output / method
     folder.mkdir()
-    if method not in FILLS:
+    if method not in FILL_CHOICES:
         steps, values = make_plan(method, spectra, mask_steps)
     corrupted = spectra.copy()
     rows, timings = [], []
@@ -150,8 +171,8 @@ def run_method(method, spectra, actual, predictors, clean, baseline, mask_steps,
 
     for level in levels:
         # Change only the new bins; retain all contamination from previous levels.
-        if method in FILLS:
-            corrupted = fill_masked(spectra, mask_steps <= level, method)
+        if method in FILL_CHOICES:
+            corrupted = fill_masked(spectra, mask_steps <= level, method, outliers)
         else:
             selected = (steps > previous) & (steps <= level)
             corrupted[selected] = values[selected] if isinstance(values, np.ndarray) else values
@@ -183,7 +204,8 @@ def run_method(method, spectra, actual, predictors, clean, baseline, mask_steps,
     stability.save_rows(folder / 'scores.csv', scores)
     stability.plot_contamination(
         rows, list(predictors), folder / 'comparison.png', show=False,
-        title=method.replace('_', ' ').title() + ': degradation relative to clean baseline',
+        title=(f'{mask_pattern} masks / {method}' if method in FILL_CHOICES else method)
+              + ': degradation relative to clean baseline',
         end_percent=levels[-1],
     )
     return scores
@@ -193,8 +215,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True, help='New results directory')
     parser.add_argument('--experiment', choices=['contaminations', 'fills'], default='contaminations')
-    parser.add_argument('--fills', nargs='+', choices=FILLS,
-                        help='Fills to compare with --experiment fills (default: all three)')
+    parser.add_argument('--fills', nargs='+', choices=FILL_CHOICES,
+                        help='Fills to compare (default: zero one interpolation; outliers optional)')
+    parser.add_argument('--mask-pattern', choices=['random', 'blocks'], default=None,
+                        help='With fills: per-star random pixels (default) or shared five-pixel blocks')
     parser.add_argument('--models', nargs='+', choices=['MLP', 'Transformer', 'LLM'],
                         default=['MLP', 'Transformer'])
     parser.add_argument('--device', choices=['cpu', 'cuda'], default='cpu')
@@ -203,6 +227,9 @@ def main():
     args = parser.parse_args()
     if args.fills and args.experiment != 'fills':
         parser.error('--fills requires --experiment fills')
+    if args.mask_pattern and args.experiment != 'fills':
+        parser.error('--mask-pattern requires --experiment fills')
+    mask_pattern = args.mask_pattern or 'random'
     output = args.output
     methods = list(dict.fromkeys(args.fills or FILLS)) if args.experiment == 'fills' else METHODS
     args.models = list(dict.fromkeys(args.models))
@@ -224,7 +251,10 @@ def main():
     metadata = {
         'status': 'running', 'seed': SEED, 'levels': levels, 'methods': methods,
         'experiment': args.experiment,
-        'masking': 'cumulative row-id seeded random order for random masks',
+        'masking': 'cumulative; random pixels independent per row ID; five-pixel blocks shared across rows',
+        'mask_pattern': mask_pattern if args.experiment == 'fills' else 'per contamination method',
+        'shared_block_size': 5,
+        'outlier_definition': 'clean per-wavelength mean +/- uniform(3.00001, 9.99999) population std; fixed values',
         'interpolation': 'pixel coordinates; original unmasked anchors; edge fill 1.0',
         'threads': 4, 'device': str(device), 'test_rows': len(row_ids),
         'llm_backbone': str(args.llm_backbone) if args.llm_backbone else None,
@@ -256,15 +286,19 @@ def main():
     stability.save_rows(output / 'clean_metrics.csv', [row for rows in baseline.values() for row in rows])
     np.savez(output / 'clean_predictions.npz', row_ids=row_ids, actual=actual, **clean)
 
-    mask_steps = random_steps(row_ids, spectra.shape[1])
+    outliers = None
+    if args.experiment == 'fills':
+        mask_steps, outliers = make_fill_plan(spectra, row_ids, mask_pattern, 'outliers' in methods)
+    else:
+        mask_steps = random_steps(row_ids, spectra.shape[1])
     all_scores = []
     for method in methods:
         scores = run_method(method, spectra, actual, predictors, clean, baseline, mask_steps, device,
-                            output, levels)
+                            output, levels, outliers, mask_pattern)
         all_scores.extend(dict(row, contamination_method=method) for row in scores)
         stability.save_rows(output / 'all_scores.csv', all_scores)
     if args.experiment == 'fills':
-        summarize_fills(output, list(predictors), methods)
+        summarize_fills(output, list(predictors), methods, mask_pattern)
     metadata.update(status='completed', elapsed_seconds=time.time() - started)
     write_json(output / 'evaluation_config.json', metadata)
     write_json(output / 'progress.json', {'status': 'completed', 'elapsed_seconds': metadata['elapsed_seconds']})

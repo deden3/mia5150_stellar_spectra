@@ -291,18 +291,15 @@ def timed_prediction(predict, inputs, device):
     return predicted, elapsed
 
 
-def make_contamination_plan(X_test, c_block_size=5, seed=SEED):
-    """Assign each wavelength to a step; use the same mask for every spectrum.
+def make_block_steps(n_flux, c_block_size, rng):
+    """Assign cumulative block masks shared by every spectrum.
 
     Pick random valid block starts, remove occupied indices and invalidate
     starts up to block_size - 1 positions before them to prevent overlap.
     When no full block fits, use the largest remaining clean run that fits.
-    Outlier statistics are computed once per wavelength from clean test data.
     """
-    if c_block_size < 1 or c_block_size > X_test.shape[1]:
+    if c_block_size < 1 or c_block_size > n_flux:
         raise ValueError('Block size must be between 1 and the spectrum length.')
-    rng = np.random.default_rng(seed)
-    n_flux = X_test.shape[1]
     clean = np.ones(n_flux, dtype=bool)
     step_for_bin = np.zeros(n_flux, dtype=np.int16)
     for step in range(1, 101):
@@ -320,6 +317,13 @@ def make_contamination_plan(X_test, c_block_size=5, seed=SEED):
             clean[start:start + width] = False
             step_for_bin[start:start + width] = step
             needed -= width
+    return step_for_bin
+
+
+def make_contamination_plan(X_test, c_block_size=5, seed=SEED):
+    """Dmitri's shared blocks and per-wavelength mean +/- 3–10 sigma outliers."""
+    rng = np.random.default_rng(seed)
+    step_for_bin = make_block_steps(X_test.shape[1], c_block_size, rng)
     mean = X_test.mean(axis=0, dtype=np.float64)
     sigma = X_test.std(axis=0, dtype=np.float64)
     if np.any(sigma == 0):
