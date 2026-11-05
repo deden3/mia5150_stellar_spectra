@@ -101,8 +101,10 @@ def summarize_fills(output, model_names, fills=FILLS, mask_pattern='random'):
                 levels = np.array([float(r['contamination_percent']) for r in selected])
                 ratios = np.array([float(r['MAE_ratio']) for r in selected])
                 doubled = levels[ratios >= 2]
+                # Explicit trapezoidal integration supports old and new NumPy versions.
+                area = np.sum(np.diff(levels) * (ratios[:-1] + ratios[1:]) / 2)
                 summaries.append({'fill': fill, 'model': model, 'target': target,
-                    'average_MAE_ratio_0_30': float(np.trapz(ratios, levels) / 30),
+                    'average_MAE_ratio_0_30': float(area / 30),
                     'slope_MAE_ratio_per_percentage_point_0_5': float(np.polyfit(
                         levels[levels <= 5], ratios[levels <= 5], 1)[0]),
                     'first_double_percent': int(doubled[0]) if doubled.size else 'not reached'})
