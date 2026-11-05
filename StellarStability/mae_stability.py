@@ -36,7 +36,7 @@ REFERENCE_RUN = SELECTED_RUN
 DATA = ROOT / 'Data' / 'stellar_data'
 OUT = ROOT / 'StellarStability'
 TRANSFORMER_RUN = ROOT / 'transformer_runs' / 'tfr_streg_3cls_3heads_p50_alr_20261024_131603_371438'
-LLM_RUN = ROOT / 'Frozen LLM' / 'runs_llm' / 'qwen15b_frozen_p80'
+LLM_RUN = ROOT / 'Frozen LLM' / 'runs_llm' / 'qwen15b_frozen_p80_plateau_local'
 SEED = 42
 
 
@@ -224,7 +224,7 @@ def load_frozen_llm(checkpoint_file, backbone_path, device, row_ids, actual):
     """Restore local trained adapters and the cached pretrained backbone only."""
     sys.path.insert(0, str(ROOT / 'Frozen LLM'))
     from huggingface_hub import snapshot_download
-    from llm.train import Config, build_model
+    from llm.train_alr import Config, build_model
 
     # Local project checkpoints contain NumPy scaler arrays serialized with pickle.
     checkpoint = torch.load(checkpoint_file, map_location='cpu', weights_only=False)

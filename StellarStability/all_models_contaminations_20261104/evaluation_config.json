@@ -1,0 +1,65 @@
+{
+  "status": "completed",
+  "seed": 42,
+  "levels": [
+    0,
+    1,
+    2,
+    5,
+    10,
+    15,
+    20,
+    25,
+    30,
+    35,
+    40,
+    45,
+    50,
+    55,
+    60,
+    65,
+    70,
+    75,
+    80,
+    85,
+    90,
+    95,
+    100
+  ],
+  "methods": [
+    "block_outliers",
+    "random_masking",
+    "gaussian_replacement"
+  ],
+  "experiment": "contaminations",
+  "masking": "cumulative; random pixels independent per row ID; five-pixel blocks shared across rows",
+  "mask_pattern": "per contamination method",
+  "shared_block_size": 5,
+  "outlier_definition": "clean per-wavelength mean +/- uniform(3.00001, 9.99999) population std; fixed values",
+  "interpolation": "pixel coordinates; original unmasked anchors; edge fill 1.0",
+  "threads": 4,
+  "device": "cuda",
+  "test_rows": 11421,
+  "llm_backbone": null,
+  "llm_batch_size": 16,
+  "checkpoints": {
+    "MLP": {
+      "path": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\runs\\mlp_depth_selected_20261028\\best_model.pt",
+      "sha256": "1e7d6524767845b7a8eb4326e3732aa2b51cfa451196c10895efa0830c059e35"
+    },
+    "Transformer": {
+      "path": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\transformer_runs\\tfr_streg_3cls_3heads_p50_alr_20261024_131603_371438\\best_supervised_transformer_3cls.pt",
+      "sha256": "09058904193242924a320b4a147e4c22324769533f1ccb0cdbc90c2cb7fdec41"
+    },
+    "LLM": {
+      "path": "C:\\Dev\\uottawa\\mia5150_stellar_spectra\\Frozen LLM\\runs_llm\\qwen15b_frozen_p80_plateau_local\\best.pt",
+      "sha256": "c6ac4d0bad4c6f0ec6380d963d8dff4501955dc039f2645a0bf1435bffe9ee2c"
+    }
+  },
+  "data_sha256": {
+    "row_ids": "20687f89c6022ce72720f01a5ce1b5030f95790cd9c8e77ae6bf674ab4ff5377",
+    "spectra": "d5f6dbe22b53d5ef7bee3c0171dcef562c457604637fcc7f4583105ee247a821",
+    "targets": "b942a6c03cf54bc689cd048c8d13ca4a063624eac88cfc741a467837829c3222"
+  },
+  "elapsed_seconds": 2307.957887649536
+}
