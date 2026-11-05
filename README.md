@@ -74,3 +74,78 @@ The selected model is a single network. Its three heads predict the three
 stellar targets together. The inherited row split may contain repeated
 observations of a star across splits, and the test set has been inspected during
 previous experiments; these scores are not independent external validation.
+
+## Compare contamination across MLP, Transformer, and LLM
+
+`StellarStability/compare_contamination_methods.py` evaluates the saved checkpoints
+without retraining, on the same 11,421 test spectra. Each model receives identical
+contaminated inputs. Targets are **Teff (temperature, K), FeH (metallicity, dex),
+and logg (surface gravity, dex)**.
+
+After the setup above, install the additional LLM inference dependencies and fetch
+its saved test predictions (used to verify test IDs and targets):
+
+```sh
+.venv-mlp/bin/python -m pip install -r requirements-stability.txt
+git lfs pull --include="Frozen LLM/runs_llm/qwen15b_frozen_p80/test_predictions.npz"
+.venv-mlp/bin/python -c "from huggingface_hub import snapshot_download; snapshot_download('Qwen/Qwen2.5-1.5B-Instruct', revision='989aa7980e4cf806f80c7fef2b1adb7bc71aa306', local_dir='.venv-mlp/qwen-backbone', allow_patterns=['config.json', '*.safetensors'])"
+```
+
+The Qwen download is approximately 3 GB; the repository's LLM checkpoint contains
+only trained adapter/head weights. The command downloads the frozen backbone into the ignored virtual-environment
+directory. If it is already downloaded elsewhere, pass that directory with
+`--llm-backbone /path/to/downloaded/snapshot`.
+
+### Interpolation across all three models
+
+Run from the repository root, using a **new output directory**:
+
+```sh
+MPLBACKEND=Agg .venv-mlp/bin/python StellarStability/compare_contamination_methods.py \
+  --experiment fills --fills interpolation \
+  --models MLP Transformer LLM --device cuda --llm-batch-size 16 \
+  --llm-backbone .venv-mlp/qwen-backbone \
+  --output StellarStability/interpolation_three_models
+```
+
+This needs a CUDA-capable PyTorch installation and GPU. Reduce `--llm-batch-size`
+if GPU memory is insufficient. CPU inference is supported with `--device cpu`,
+but the local LLM benchmark projected days for full sweeps. For the faster
+MLP/Transformer comparison, use `--models MLP Transformer --device cpu`.
+The full LLM interpolation sweep has not yet been completed here.
+
+Masking increases from **0% to 30% in 1% steps**, using cumulative random pixel
+positions and seed 42. `fill_masked(..., method='interpolation')` bridges each gap
+between surviving original pixels in pixel coordinates. Edge gaps use 1.0.
+Unmasked values stay unchanged. This tests random missing data followed by
+interpolation, not masking known spectral lines; 1.0 is the normalized median,
+not necessarily the local continuum.
+
+### Compare interpolation against other fills
+
+Use the same command with `--fills zero one interpolation` (or omit `--fills`)
+and a different output directory. This compares all three replacements at the
+same masked positions. The default `--experiment contaminations` instead runs
+block outliers, zero masking, and Gaussian **replacement** over 0–100%; Gaussian
+replacement is not additive measurement noise.
+
+### Charts and scores
+
+- `interpolation/comparison.png`: **3 × 3 panels** for three models. Columns are
+  MLP, Transformer, LLM; rows are MAE, RMSE, and R² divided by their clean values.
+  Each panel shows Teff, FeH, logg, and their arithmetic mean.
+- `absolute_mae_comparison.png`: columns are the models; rows are Teff, FeH,
+  logg. Lines compare the requested fills in physical units. Lower MAE is better.
+- Each fill's `metrics.csv` contains absolute metrics and clean-normalized ratios;
+  `scores.csv` contains integrated mean-target ratios over the sweep.
+- `fill_summary.csv` gives each model/target's average MAE ratio over 0–30%,
+  fitted initial slope over 0–5% (ratio per percentage point), and the first
+  percentage doubling clean MAE, or `not reached`.
+- `evaluation_config.json` records settings and model/data hashes; `progress.json`
+  and per-fill `timings.csv` show progress. Partial metrics are saved during the run.
+
+Ratios measure degradation relative to each model's own baseline; also compare
+absolute errors. These one-seed, 0–30% scores are not directly comparable to the
+older 0–100% summaries. Model paths are defined in `mae_stability.py` and use the
+selected depth-search MLP, `tfr_streg_3cls_3heads_p50_alr_20261024_131603_371438`
+Transformer, and `Frozen LLM/runs_llm/qwen15b_frozen_p80` checkpoint.

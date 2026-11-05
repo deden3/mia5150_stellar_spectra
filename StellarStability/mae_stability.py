@@ -230,14 +230,18 @@ def load_frozen_llm(checkpoint_file, backbone_path, device, row_ids, actual):
     checkpoint = torch.load(checkpoint_file, map_location='cpu', weights_only=False)
     config = Config(**checkpoint['config'])
     data_dir = ROOT / 'Frozen LLM'
-    with np.load(data_dir / 'mlp_splits.npz') as saved:
-        np.testing.assert_array_equal(saved['test'], row_ids)
-    llm_actual = np.load(data_dir / 'y_mlp.npy', mmap_mode='r')[row_ids]
-    np.testing.assert_array_equal(llm_actual.astype(np.float64), actual)
+    if (data_dir / 'mlp_splits.npz').exists() and (data_dir / 'y_mlp.npy').exists():
+        with np.load(data_dir / 'mlp_splits.npz') as saved:
+            np.testing.assert_array_equal(saved['test'], row_ids)
+        llm_actual = np.load(data_dir / 'y_mlp.npy', mmap_mode='r')[row_ids]
+        np.testing.assert_array_equal(llm_actual.astype(np.float64), actual)
     saved_predictions = checkpoint_file.parent / 'test_predictions.npz'
     if saved_predictions.exists():
         with np.load(saved_predictions) as saved:
             np.testing.assert_array_equal(saved['ids'], row_ids)
+            np.testing.assert_array_equal(saved['y_true'].astype(np.float64), actual)
+    elif not (data_dir / 'mlp_splits.npz').exists() or not (data_dir / 'y_mlp.npy').exists():
+        raise ValueError('LLM alignment requires saved predictions or its original split and targets.')
     config.model_name = str(backbone_path) if backbone_path else snapshot_download(
         config.model_name, local_files_only=True,
     )
@@ -409,14 +413,14 @@ def run_contamination(X_test, actual, row_ids, predictors, output,
     return results
 
 
-def contamination_sweep_scores(rows):
-    """Integrate mean target ratios over 0–100% contamination, then divide by 100."""
+def contamination_sweep_scores(rows, end_percent=100):
+    """Integrate mean target ratios over the specified range, normalized by its width."""
     scores = []
     for name in dict.fromkeys(row['method'] for row in rows):
         selected = [row for row in rows if row['method'] == name]
         steps = np.array(sorted({float(row['contamination_percent']) for row in selected}))
-        if len(steps) < 2 or steps[0] != 0 or steps[-1] != 100:
-            raise ValueError('Sweep scores require the complete 0–100% contamination range.')
+        if len(steps) < 2 or steps[0] != 0 or steps[-1] != end_percent:
+            raise ValueError(f'Sweep scores require the complete 0–{end_percent}% range.')
         for metric in ['MAE', 'RMSE', 'R2']:
             averages = np.array([
                 np.mean([float(row[f'{metric}_ratio']) for row in selected
@@ -426,7 +430,7 @@ def contamination_sweep_scores(rows):
             # Explicit trapezoidal integration also supports older NumPy versions.
             area = np.sum(np.diff(steps) * (averages[:-1] + averages[1:]) / 2)
             scores.append({'method': name, 'metric': metric,
-                           'sweep_score': float(area / 100)})
+                           'sweep_score': float(area / end_percent)})
     return scores
 
 
@@ -490,22 +494,24 @@ def run_noise_reference(X_test, actual, row_ids, predictors, clean_predictions,
     np.savez_compressed(output / 'noise_predictions.npz', **saved)
 
 
-def plot_contamination(rows, model_names, path, show=True):
+def plot_contamination(rows, model_names, path, show=True,
+                       title='Cumulative outlier contamination: metric ratios to clean baselines',
+                       end_percent=100):
     """Plot target ratios and their arithmetic mean for each metric and model."""
     if len(model_names) > 3:
         raise ValueError('The comparison figure supports up to three models.')
-    fig, axes = plt.subplots(3, 3, figsize=(16, 11), sharex=True,
-                             sharey='row', constrained_layout=True)
+    fig, axes = plt.subplots(3, len(model_names), figsize=(5.4 * len(model_names), 11), sharex=True,
+                             sharey='row', constrained_layout=True, squeeze=False)
     metrics = ['MAE', 'RMSE', 'R2']
     scores = {(row['method'], row['metric']): row['sweep_score']
-              for row in contamination_sweep_scores(rows)}
-    for column in range(3):
+              for row in contamination_sweep_scores(rows, end_percent)}
+    for column in range(len(model_names)):
         name = model_names[column] if column < len(model_names) else None
         axes[0, column].set_title(name or f'Model {column + 1} (reserved)')
         for row_index, metric in enumerate(metrics):
             ax = axes[row_index, column]
             ax.axhline(1, color='gray', linewidth=0.8, linestyle='--')
-            ax.set_xlim(0, 100)
+            ax.set_xlim(0, end_percent)
             ax.grid(alpha=0.25)
             if column == 0:
                 label = r'$R^2$' if metric == 'R2' else metric
@@ -534,7 +540,7 @@ def plot_contamination(rows, model_names, path, show=True):
                     transform=ax.transAxes, va='top', fontsize=9,
                     bbox={'facecolor': 'white', 'alpha': 0.8, 'edgecolor': 'none'})
             ax.legend(fontsize=9, loc='lower left' if metric == 'R2' else 'lower right')
-    fig.suptitle('Cumulative outlier contamination: metric ratios to clean baselines', fontsize=14)
+    fig.suptitle(title, fontsize=14)
     fig.savefig(path, dpi=180)
     if show:
         if 'agg' == plt.get_backend().lower():
