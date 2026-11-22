@@ -1,16 +1,27 @@
 # Transformer spectra: architectures, approaches and experiments
 
-This document describes the Transformer implementation by approach, with numbered sections for reference. All 24 run folders previously inventoried are retained. Experiments are chronological within each approach; Section 7 provides the complete chronological index. Dates come from folder names. `eval128_20261018` has a date without a time, so its order relative to other October 18 runs is unspecified.
+This document describes the Transformer implementation by approach, with numbered sections for reference. All 24 run folders previously inventoried are retained. Experiments are chronological within each approach; Section 8 provides the complete chronological index. Dates come from folder names. `eval128_20261018` has a date without a time, so its order relative to other October 18 runs is unspecified.
 
-## 1. General Transformer block
+## 1. General approach
 
-### 1.1. Main configuration
+The Transformer experiments followed four stages, using the same prepared spectra and fixed training, validation and test partitions:
+
+1. **Validate representation learning.** Train a Transformer encoder with an MLP decoder to reconstruct spectra without stellar labels. Evaluate the learned representations using linear ridge-regression probes against a randomly initialized encoder, and compare embedding widths and positional encodings.
+2. **Predict stellar parameters from pretrained representations.** Attach an MLP regression head to the encoder's CLS representation to predict effective temperature (Teff), metallicity (FeH) and surface gravity (logg). Evaluate both a frozen encoder and joint fine-tuning of the encoder and regression head.
+3. **Evaluate direct supervised regression.** Train a Supervised Transformer Regressor (STR) from random initialization as an alternative to reconstruction pretraining. Compare a shared three-output MLP with three target-specific MLPs, initially using one shared CLS token, and investigate spectral patch size and embedding width.
+4. **Introduce target-specific summaries.** Replace the single CLS token with three jointly trained CLS tokens, each connected to its corresponding parameter-specific MLP. Evaluate this task-specific STR through patch-size, depth, attention-head, learning-rate-scheduling and random-seed variations.
+
+Models are selected using validation performance and evaluated on the held-out test set using per-parameter MAE, RMSE and R².
+
+## 2. General Transformer block
+
+### 2.1. Main configuration
 
 **STR stands for Supervised Transformer Regressor**, the project's primary Transformer model for predicting three continuous stellar parameters from a spectrum: effective temperature (Teff), metallicity (FeH), and surface gravity (logg). It combines flux embeddings, one or three CLS summary tokens, a stack of Transformer encoder blocks, and one shared or three target-specific MLP regression heads. The encoder and regression heads are initialized randomly and trained together using labeled spectra, minimizing mean squared error across the three standardized targets. Its outputs are converted back to K for Teff and dex for FeH and logg using the saved target means and scales.
 
-The Transformer block described here is the shared building component used by STR and the earlier autoencoder experiments. STR learns its representations directly from the stellar-parameter regression objective; the autoencoder learns from spectrum reconstruction, and the pretrained regression-head approaches attach predictors to that reconstruction-trained encoder. Sections 5 and 6 describe STR's complete structures and recorded variations.
+The Transformer block described here is the shared building component used by STR and the earlier autoencoder experiments. STR learns its representations directly from the stellar-parameter regression objective; the autoencoder learns from spectrum reconstruction, and the pretrained regression-head approaches attach predictors to that reconstruction-trained encoder. Sections 6 and 7 describe STR's complete structures and recorded variations.
 
-The common encoder is implemented by `EncoderBlock` and `SpectrumEncoder` in [train_spectrum_autoencoder.py](train_spectrum_autoencoder.py). It uses bidirectional self-attention, pre-layer normalization, residual additions and a token-wise feed-forward network. Each stacked block has independent parameters. A final LayerNorm normalizes the retained CLS representation(s).
+The common encoder is implemented by `EncoderBlock` and `SpectrumEncoder` in [train_stellar_base.py](train_stellar_base.py). The autoencoder, regression-head and STR training scripts import their shared encoder, data and training helpers from this module. It uses bidirectional self-attention, pre-layer normalization, residual additions and a token-wise feed-forward network. Each stacked block has independent parameters. A final LayerNorm normalizes the retained CLS representation(s).
 
 | Setting | Mainly used | Variations recorded in this project |
 | --- | --- | --- |
@@ -29,7 +40,7 @@ The common encoder is implemented by `EncoderBlock` and `SpectrumEncoder` in [tr
 
 At width 128 with four attention heads, each head processes 32 features. The eight-head variant uses 16 features per head; width 256 with four heads uses 64. Output regression heads are separate MLPs and must not be confused with attention heads.
 
-### 1.2. Block computation and schema
+### 2.2. Block computation and schema
 
 For token tensor `X`, the block computes `U = X + Dropout(W_out Attention(Q,K,V))`, where `Q,K,V` come from a joint linear projection of `LayerNorm(X)`. It then computes `Y = U + Dropout(FFN(LayerNorm(U)))`. The FFN is `Linear(D,F) -> GELU -> Dropout -> Linear(F,D)`. Attention dropout is active only during training.
 
@@ -176,13 +187,13 @@ flowchart TD
     ADD2 --> Y["Output to next block [1,16,128]"]
 ```
 
-### 1.3. Why this block fits the task
+### 2.3. Why this block fits the task
 
 Bidirectional attention allows spectral regions to exchange information across the complete observed spectrum. CLS provides a compact summary for reconstruction or stellar-parameter regression. Residual paths preserve information while blocks refine it; pre-norm normalizes each sublayer input. These are architectural explanations supported by the implementation, rather than an experimentally verified comparison with other block families. The saved runs do not establish that pre-norm or GELU outperform alternatives.
 
-## 2. Flux embedding and positional information
+## 3. Flux embedding and positional information
 
-### 2.1. From scalar flux or patch to a vector
+### 3.1. From scalar flux or patch to a vector
 
 Prepared inputs have shape `(B, 4000)` and preserve spectral-bin order. The autoencoder records per-spectrum median normalization with no additional input normalization. For patch size `P`, reshape to `(B, 4000/P, P)` without overlap. A shared trainable `Linear(P,D)` maps every patch `x_i` to `e_i = W x_i + b`, producing `(B, 4000/P, D)`. For `P=1`, each scalar flux becomes a D-dimensional vector through the same affine projection; its spectral location is supplied separately by position encoding.
 
@@ -193,9 +204,9 @@ Prepared inputs have shape `(B, 4000)` and preserve spectral-bin order. The auto
 | 20 | 200 | 201 | 203 |
 | 50 | 80 | 81 | 83 |
 
-Only combinations listed in Section 6 were run. Larger patches shorten attention sequences but combine more neighboring flux bins in each initial projection. Dense attention score matrices scale quadratically with token count; this explains the computational attraction of patching, without claiming a measured speedup from that formula alone.
+Only combinations listed in Section 7 were run. Larger patches shorten attention sequences but combine more neighboring flux bins in each initial projection. Dense attention score matrices scale quadratically with token count; this explains the computational attraction of patching, without claiming a measured speedup from that formula alone.
 
-### 2.2. CLS and position embeddings
+### 3.2. CLS and position embeddings
 
 One or three trainable CLS vectors are prepended to the flux tokens. Learned absolute position embeddings have shape `(1,T,D)` and are added to the entire sequence, including CLS positions. CLS and learned positions are initialized with normal standard deviation 0.02.
 
@@ -211,9 +222,9 @@ flowchart LR
     STACK --> Z["Select CLS outputs; final LayerNorm"]
 ```
 
-## 3. Autoencoder and representation evaluation
+## 4. Autoencoder and representation evaluation
 
-### 3.1. Reconstruction topology and training
+### 4.1. Reconstruction topology and training
 
 The autoencoder uses one CLS token and scalar flux tokens. Its decoder is a dense GELU network `D -> 512 -> 1024 -> 4000`, with a linear output. It reconstructs the input spectrum without stellar labels. This is a Transformer encoder followed by an MLP reconstruction decoder; the decoder is not an attention stack.
 
@@ -228,23 +239,23 @@ flowchart LR
     R --> LOSS
 ```
 
-### 3.2. Autoencoder attempts and selection rationale
+### 4.2. Autoencoder attempts and selection rationale
 
-The three attempts compare learned positions at width 128, fixed coordinates at width 128, and learned positions at width 256. All use four layers, four attention heads, feed-forward width 512, dropout 0.1, learning rate 0.0001, batch size 32 and seed 42. Exact outcomes are retained in Section 3.4.
+The three attempts compare learned positions at width 128, fixed coordinates at width 128, and learned positions at width 256. All use four layers, four attention heads, feed-forward width 512, dropout 0.1, learning rate 0.0001, batch size 32 and seed 42. Exact outcomes are retained in Section 4.4.
 
 The width-128 learned-position model has the lowest saved reconstruction validation MSE (0.00308273) and test MSE (0.00316523). Fixed positioning gives test MSE 0.00414671; width 256 gives 0.00347024. These results support retaining width 128 with learned positions among these attempts. This is a retrospective rationale from the available evidence; no original design-decision record establishes it as the historical reason. The block remains the common implementation when later supervised runs change tokenization and outputs.
 
-### 3.3. Evaluating the representation carried by a spectrum
+### 4.3. Evaluating the representation carried by a spectrum
 
 The representation evaluations extract one CLS vector per spectrum from both the trained autoencoder encoder and a randomly initialized encoder. A separate StandardScaler is fit on each encoder's training embeddings. Ridge regression predicts all three standardized targets; alpha is selected using mean validation standardized MSE from `0.0001, 0.001, 0.01, 0.1, 1, 10, 100, 1000`. Test spectra are then evaluated without fitting on the test set. PCA is fit on training embeddings to inspect variance and effective dimensionality.
 
 For width 128, the trained representation gives test MAE `(89.4812 K, 0.151475 dex, 0.258941 dex)`, compared with `(237.928 K, 0.450227 dex, 0.405071 dex)` for random embeddings. Width 256 gives trained-probe MAE `(112.492 K, 0.208715 dex, 0.255841 dex)`. Width 128 is better for Teff and FeH; width 256 is slightly better for logg. Trained latent effective rank is approximately 6.11 at width 128 and 4.07 at width 256, with no near-constant dimensions in either trained representation. These probes show useful label information in the reconstruction-trained features; they do not establish that reconstruction is the best regression objective.
 
-### 3.4. Autoencoder and probe experiment records
+### 4.4. Autoencoder and probe experiment records
 
 Records below preserve the historical configurations and results, ordered by run-name date within this approach.
 
-#### 3.4.1. tfr_aenc_20261017_183814_062427
+#### 4.4.1. tfr_aenc_20261017_183814_062427
 
 **Timestamp:** 2026-10-17 18:38:14
 
@@ -317,7 +328,7 @@ Records below preserve the historical configurations and results, ordered by run
 
 Sources: [configuration](../transformer_runs/tfr_aenc_20261017_183814_062427/config.json), [metrics](../transformer_runs/tfr_aenc_20261017_183814_062427/reconstruction_metrics.csv).
 
-#### 3.4.2. eval128_20261018
+#### 4.4.2. eval128_20261018
 
 **Timestamp:** 2026-10-18 (time not recorded in folder name). Evaluates the October 17 autoencoder.
 
@@ -382,7 +393,7 @@ Sources: [configuration](../transformer_runs/tfr_aenc_20261017_183814_062427/con
 
 Sources: [configuration](../transformer_runs/eval128_20261018/evaluation_config.json), [metrics](../transformer_runs/eval128_20261018/representation_metrics.csv).
 
-#### 3.4.3. tfr_aenc_fixedpe_20261018_200221_799936
+#### 4.4.3. tfr_aenc_fixedpe_20261018_200221_799936
 
 **Timestamp:** 2026-10-18 20:02:21
 
@@ -455,7 +466,7 @@ Sources: [configuration](../transformer_runs/eval128_20261018/evaluation_config.
 
 Sources: [configuration](../transformer_runs/tfr_aenc_fixedpe_20261018_200221_799936/config.json), [metrics](../transformer_runs/tfr_aenc_fixedpe_20261018_200221_799936/reconstruction_metrics.csv).
 
-#### 3.4.4. tfr_aenc256x4_20261020_211742_472194
+#### 4.4.4. tfr_aenc256x4_20261020_211742_472194
 
 **Timestamp:** 2026-10-20 21:17:42
 
@@ -528,7 +539,7 @@ Sources: [configuration](../transformer_runs/tfr_aenc_fixedpe_20261018_200221_79
 
 Sources: [configuration](../transformer_runs/tfr_aenc256x4_20261020_211742_472194/config.json), [metrics](../transformer_runs/tfr_aenc256x4_20261020_211742_472194/reconstruction_metrics.csv).
 
-#### 3.4.5. eval256_20261021_162709_644716
+#### 4.4.5. eval256_20261021_162709_644716
 
 **Timestamp:** 2026-10-21 16:27:09
 
@@ -593,15 +604,15 @@ Sources: [configuration](../transformer_runs/tfr_aenc256x4_20261020_211742_47219
 
 Sources: [configuration](../transformer_runs/eval256_20261021_162709_644716/evaluation_config.json), [metrics](../transformer_runs/eval256_20261021_162709_644716/representation_metrics.csv).
 
-## 4. Regression heads on pretrained encoders
+## 5. Regression heads on pretrained encoders
 
-### 4.1. Head attachment and frozen training
+### 5.1. Head attachment and frozen training
 
 The reconstruction MLP is removed from the prediction path. The normalized CLS output of the pretrained encoder feeds a GELU MLP `D -> 64 -> 32 -> 3`, with linear outputs in the fixed order Teff, FeH, logg. Thus the head attaches after the encoder's final CLS LayerNorm, rather than to individual flux tokens or the reconstructed spectrum.
 
 In frozen mode, embeddings are extracted with a fixed encoder and only the MLP is optimized. The width-128 and width-256 frozen runs use respective input widths 128 and 256, with the same 64 and 32 hidden widths. Their test standardized MSE values are 0.142898 and 0.224043 respectively. Encoding batch size and head-training batch size are separate saved settings.
 
-### 4.2. Joint fine-tuning variation
+### 5.2. Joint fine-tuning variation
 
 Fine-tuning trains the pretrained encoder and the attached regression MLP together using stellar labels. Recorded rates are 0.00001 for the encoder and 0.001 for the head. The October 20 run explicitly initializes the MLP from the October 18 frozen-head checkpoint; the October 19 configuration does not record a source head checkpoint, so its initial head weights cannot be established from that field. Their test standardized MSE values are 0.101651 and 0.111678 respectively.
 
@@ -615,9 +626,9 @@ flowchart LR
     MODE -.-> H
 ```
 
-### 4.3. Regression-head experiment records
+### 5.3. Regression-head experiment records
 
-#### 4.3.1. tfr_rhead_20261018_184232_620871
+#### 5.3.1. tfr_rhead_20261018_184232_620871
 
 **Timestamp:** 2026-10-18 18:42:32
 
@@ -682,7 +693,7 @@ flowchart LR
 
 Sources: [configuration](../transformer_runs/tfr_rhead_20261018_184232_620871/regression_config.json), [metrics](../transformer_runs/tfr_rhead_20261018_184232_620871/test_metrics.csv).
 
-#### 4.3.2. tfr_ftune_20261019_092533_380425
+#### 5.3.2. tfr_ftune_20261019_092533_380425
 
 **Timestamp:** 2026-10-19 09:25:33
 
@@ -752,7 +763,7 @@ Sources: [configuration](../transformer_runs/tfr_rhead_20261018_184232_620871/re
 
 Sources: [configuration](../transformer_runs/tfr_ftune_20261019_092533_380425/regression_config.json), [metrics](../transformer_runs/tfr_ftune_20261019_092533_380425/test_metrics.csv).
 
-#### 4.3.3. tfr_ftune-aenc-1017-1838-rhead1018-1842_20261020_085005_253897
+#### 5.3.3. tfr_ftune-aenc-1017-1838-rhead1018-1842_20261020_085005_253897
 
 **Timestamp:** 2026-10-20 08:50:05
 
@@ -822,7 +833,7 @@ Sources: [configuration](../transformer_runs/tfr_ftune_20261019_092533_380425/re
 
 Sources: [configuration](../transformer_runs/tfr_ftune-aenc-1017-1838-rhead1018-1842_20261020_085005_253897/regression_config.json), [metrics](../transformer_runs/tfr_ftune-aenc-1017-1838-rhead1018-1842_20261020_085005_253897/test_metrics.csv).
 
-#### 4.3.4. tfr_rhead256_20261021_164508_324466
+#### 5.3.4. tfr_rhead256_20261021_164508_324466
 
 **Timestamp:** 2026-10-21 16:45:08
 
@@ -890,13 +901,13 @@ Sources: [configuration](../transformer_runs/tfr_ftune-aenc-1017-1838-rhead1018-
 
 Sources: [configuration](../transformer_runs/tfr_rhead256_20261021_164508_324466/regression_config.json), [metrics](../transformer_runs/tfr_rhead256_20261021_164508_324466/test_metrics.csv).
 
-## 5. Supervised Transformer regressor (STR): structures
+## 6. Supervised Transformer regressor (STR): structures
 
-### 5.1. End-to-end supervised model
+### 6.1. End-to-end supervised model
 
 STR uses the same encoder block family with random initialization and a supervised regression loss. It does not load autoencoder weights. The script calls this `SupervisedTransformer` in [train_stellar_streg.py](train_stellar_streg.py). All encoder, embedding, CLS and output-head parameters are trained jointly using mean MSE across the three standardized targets. Physical outputs are recovered using the saved training target scales and means: `y = y_standardized * y_scale + y_mean`.
 
-### 5.2. One CLS and one shared MLP
+### 6.2. One CLS and one shared MLP
 
 A single normalized CLS vector feeds `D -> 64 -> 32 -> 3`. All targets share both the summary vector and MLP hidden layers. This is the first STR run on October 21.
 
@@ -909,7 +920,7 @@ flowchart LR
     H --> Y["Teff, FeH, logg"]
 ```
 
-### 5.3. One CLS and three independent MLPs
+### 6.3. One CLS and three independent MLPs
 
 The same CLS vector is supplied to three separate `D -> 64 -> 32 -> 1` GELU MLPs. Each head predicts one target, while the summary representation and Transformer remain shared. This structure is used by the October 22 experiments, including the patch-size and width comparisons.
 
@@ -925,7 +936,7 @@ flowchart LR
     HG --> Y
 ```
 
-### 5.4. Three CLS tokens and three independent MLPs
+### 6.4. Three CLS tokens and three independent MLPs
 
 Three learned CLS tokens participate in the same attention sequence as the flux patches. Final LayerNorm is applied to their outputs. CLS 0 feeds the Teff MLP, CLS 1 the FeH MLP, and CLS 2 the logg MLP. The summaries are target-specific, but all tokens still interact through the shared Transformer stack. They are not three independent encoders. The encoder returns `(B,3,D)` and the concatenated prediction has shape `(B,3)`.
 
@@ -945,15 +956,15 @@ flowchart LR
     HG --> Y
 ```
 
-## 6. STR as the primary Transformer model
+## 7. STR as the primary Transformer model
 
-### 6.1. Primary topology and training configuration
+### 7.1. Primary topology and training configuration
 
 STR is the primary Transformer implementation for direct stellar-parameter prediction in this document. Autoencoder reconstruction, linear probes and pretrained-head models provide the preceding exploratory approaches. Among saved completed STR runs, the lowest validation standardized MSE is 0.0771221 for the three-CLS, three-MLP model with patch size 50, width 128, four layers, four attention heads, feed-forward width 512, dropout 0.1 and learned positions. Its test standardized MSE is 0.0756402.
 
 This model processes 80 flux patches plus three CLS tokens, giving sequence shape `(B,83,128)`. Its three MLPs each use `128 -> 64 -> 32 -> 1`. The recorded training configuration uses AdamW, batch size 32, learning rate 0.0001, weight decay 0.0001, gradient norm clipping at 1.0, maximum 200 epochs and early-stopping patience 20. ReduceLROnPlateau monitors validation standardized MSE with factor 0.5, patience 5, relative threshold 0 and minimum LR ratio 0.01 (minimum rate 0.000001). The best checkpoint is epoch 64; training ends at epoch 84.
 
-### 6.2. Complete STR variation matrix
+### 7.2. Complete STR variation matrix
 
 Each row below is one recorded run, in chronological order. `P` is patch size, `D` is embedding width, `L` is block count, `A` is attention-head count, and `F` is feed-forward width. All output MLPs have hidden widths 64 and 32. All these runs use learned positions and dropout 0.1. A dash denotes an unavailable saved outcome at the time this document was updated.
 
@@ -975,7 +986,7 @@ Each row below is one recorded run, in chronological order. `P` is patch size, `
 | tfr_streg_3cls_3heads_p50_SEED123_alr_20261024_182709_689181 | 3 / 3 | 50 | 128 | 4 | 4 | 512 | plateau | 123 | 92 | 0.084812 | 0.0840627 |
 | tfr_streg_3cls_3heads_p50_SEED555_alr_20261024_194315_198086 | 3 / 3 | 50 | 128 | 4 | 4 | 512 | plateau | 555 | ? | ? | ? |
 
-### 6.3. Interpretation of the STR variations
+### 7.3. Interpretation of the STR variations
 
 The initial single-CLS shared-MLP STR records test standardized MSE 0.116955. The scalar-token single-CLS model with three MLPs records 0.0833877. Within the October 22 patched single-CLS runs, patch size 20 at width 128 records 0.0822302, compared with 0.0939080 for patch size 50, 0.0865485 for patch size 10, and 0.0984930 for patch size 20 at width 256. The width-256 run also increases feed-forward width to 1,024, so it changes more than embedding width.
 
@@ -983,17 +994,17 @@ For three CLS tokens at patch size 20, fixed learning rate records test standard
 
 At patch size 50, increasing depth to six layers records 0.0786808; increasing attention heads to eight records 0.0874189. The seed-123 run records 0.0840627. The 13:16 and 17:29 seed-42 runs have identical saved metrics and should not be counted as independent seed trials. The seed-555 record has no saved final outcome in the preserved inventory. Configuration changes and unequal training durations limit causal conclusions about individual architectural choices.
 
-### 6.4. Metrics, splits and baseline interpretation
+### 7.4. Metrics, splits and baseline interpretation
 
 The prepared dataset contains 51,421 spectra split into 35,000 training, 5,000 validation and 11,421 test rows. Training target means and scales are reused for validation, testing and inverse scaling. Reported Teff errors use K; FeH and logg use dex. Mean standardized MSE permits a joint three-target comparison, while per-target MAE, RMSE and R2 remain necessary to understand individual outputs.
 
 Earlier saved MLP baseline rows give MAE approximately `(56.7422 K, 0.0869383 dex, 0.130274 dex)`. October 24 tables instead give `(52.485 K, 0.085 dex, 0.126 dex)` with unavailable RMSE (`nan`). The historical rows below reproduce these differing records. The selected STR's test MAE is `(59.5650 K, 0.100526 dex, 0.130159 dex)`; its lowest joint error among STR runs does not imply an improvement over the reported MLP baseline on every target.
 
-### 6.5. STR experiment records
+### 7.5. STR experiment records
 
 Exact configurations and available results follow, ordered by run-name timestamp.
 
-#### 6.5.1. tfr_streg_20261021_211401_713181
+#### 7.5.1. tfr_streg_20261021_211401_713181
 
 **Timestamp:** 2026-10-21 21:14:01
 
@@ -1070,7 +1081,7 @@ Exact configurations and available results follow, ordered by run-name timestamp
 
 Sources: [configuration](../transformer_runs/tfr_streg_20261021_211401_713181/regression_config.json), [metrics](../transformer_runs/tfr_streg_20261021_211401_713181/test_metrics.csv).
 
-#### 6.5.2. tfr_streg_3heads_20261022_084634_127322
+#### 7.5.2. tfr_streg_3heads_20261022_084634_127322
 
 **Timestamp:** 2026-10-22 08:46:34
 
@@ -1149,7 +1160,7 @@ Sources: [configuration](../transformer_runs/tfr_streg_20261021_211401_713181/re
 
 Sources: [configuration](../transformer_runs/tfr_streg_3heads_20261022_084634_127322/regression_config.json), [metrics](../transformer_runs/tfr_streg_3heads_20261022_084634_127322/test_metrics.csv).
 
-#### 6.5.3. tfr_streg_3heads_p20_20261022_181831_912369
+#### 7.5.3. tfr_streg_3heads_p20_20261022_181831_912369
 
 **Timestamp:** 2026-10-22 18:18:31
 
@@ -1233,7 +1244,7 @@ Sources: [configuration](../transformer_runs/tfr_streg_3heads_20261022_084634_12
 
 Sources: [configuration](../transformer_runs/tfr_streg_3heads_p20_20261022_181831_912369/regression_config.json), [metrics](../transformer_runs/tfr_streg_3heads_p20_20261022_181831_912369/test_metrics.csv).
 
-#### 6.5.4. tfr_streg_3heads_p50_20261022_194347_843708
+#### 7.5.4. tfr_streg_3heads_p50_20261022_194347_843708
 
 **Timestamp:** 2026-10-22 19:43:47
 
@@ -1317,7 +1328,7 @@ Sources: [configuration](../transformer_runs/tfr_streg_3heads_p20_20261022_18183
 
 Sources: [configuration](../transformer_runs/tfr_streg_3heads_p50_20261022_194347_843708/regression_config.json), [metrics](../transformer_runs/tfr_streg_3heads_p50_20261022_194347_843708/test_metrics.csv).
 
-#### 6.5.5. tfr_streg_3heads_p10_20261022_203240_620235
+#### 7.5.5. tfr_streg_3heads_p10_20261022_203240_620235
 
 **Timestamp:** 2026-10-22 20:32:40
 
@@ -1401,7 +1412,7 @@ Sources: [configuration](../transformer_runs/tfr_streg_3heads_p50_20261022_19434
 
 Sources: [configuration](../transformer_runs/tfr_streg_3heads_p10_20261022_203240_620235/regression_config.json), [metrics](../transformer_runs/tfr_streg_3heads_p10_20261022_203240_620235/test_metrics.csv).
 
-#### 6.5.6. tfr_streg_3heads_p20_20261022_211304_729691
+#### 7.5.6. tfr_streg_3heads_p20_20261022_211304_729691
 
 **Timestamp:** 2026-10-22 21:13:04
 
@@ -1485,7 +1496,7 @@ Sources: [configuration](../transformer_runs/tfr_streg_3heads_p10_20261022_20324
 
 Sources: [configuration](../transformer_runs/tfr_streg_3heads_p20_20261022_211304_729691/regression_config.json), [metrics](../transformer_runs/tfr_streg_3heads_p20_20261022_211304_729691/test_metrics.csv).
 
-#### 6.5.7. tfr_streg_3cls_3heads_p20_20261024_100608_332513
+#### 7.5.7. tfr_streg_3cls_3heads_p20_20261024_100608_332513
 
 **Timestamp:** 2026-10-24 10:06:08
 
@@ -1577,7 +1588,7 @@ Sources: [configuration](../transformer_runs/tfr_streg_3heads_p20_20261022_21130
 
 Sources: [configuration](../transformer_runs/tfr_streg_3cls_3heads_p20_20261024_100608_332513/regression_config.json), [metrics](../transformer_runs/tfr_streg_3cls_3heads_p20_20261024_100608_332513/test_metrics.csv).
 
-#### 6.5.8. tfr_streg_3cls_3heads_p20_alr_20261024_110749_820596
+#### 7.5.8. tfr_streg_3cls_3heads_p20_alr_20261024_110749_820596
 
 **Timestamp:** 2026-10-24 11:07:49
 
@@ -1698,7 +1709,7 @@ Sources: [configuration](../transformer_runs/tfr_streg_3cls_3heads_p20_20261024_
 
 Sources: [configuration](../transformer_runs/tfr_streg_3cls_3heads_p20_alr_20261024_110749_820596/regression_config.json), [metrics](../transformer_runs/tfr_streg_3cls_3heads_p20_alr_20261024_110749_820596/test_metrics.csv).
 
-#### 6.5.9. tfr_streg_3cls_3heads_p10_alr_20261024_121005_587246
+#### 7.5.9. tfr_streg_3cls_3heads_p10_alr_20261024_121005_587246
 
 **Timestamp:** 2026-10-24 12:10:05
 
@@ -1819,7 +1830,7 @@ Sources: [configuration](../transformer_runs/tfr_streg_3cls_3heads_p20_alr_20261
 
 Sources: [configuration](../transformer_runs/tfr_streg_3cls_3heads_p10_alr_20261024_121005_587246/regression_config.json), [metrics](../transformer_runs/tfr_streg_3cls_3heads_p10_alr_20261024_121005_587246/test_metrics.csv).
 
-#### 6.5.10. tfr_streg_3cls_3heads_p50_alr_20261024_131603_371438
+#### 7.5.10. tfr_streg_3cls_3heads_p50_alr_20261024_131603_371438
 
 **Timestamp:** 2026-10-24 13:16:03
 
@@ -1940,7 +1951,7 @@ Sources: [configuration](../transformer_runs/tfr_streg_3cls_3heads_p10_alr_20261
 
 Sources: [configuration](../transformer_runs/tfr_streg_3cls_3heads_p50_alr_20261024_131603_371438/regression_config.json), [metrics](../transformer_runs/tfr_streg_3cls_3heads_p50_alr_20261024_131603_371438/test_metrics.csv).
 
-#### 6.5.11. tfr_streg_3cls_3heads_p50_L6_alr_20261024_141435_741690
+#### 7.5.11. tfr_streg_3cls_3heads_p50_L6_alr_20261024_141435_741690
 
 **Timestamp:** 2026-10-24 14:14:35
 
@@ -2062,7 +2073,7 @@ Sources: [configuration](../transformer_runs/tfr_streg_3cls_3heads_p50_alr_20261
 
 Sources: [configuration](../transformer_runs/tfr_streg_3cls_3heads_p50_L6_alr_20261024_141435_741690/regression_config.json), [metrics](../transformer_runs/tfr_streg_3cls_3heads_p50_L6_alr_20261024_141435_741690/test_metrics.csv).
 
-#### 6.5.12. tfr_streg_3cls_3heads_p50_AH8_alr_20261024_153005_638560
+#### 7.5.12. tfr_streg_3cls_3heads_p50_AH8_alr_20261024_153005_638560
 
 **Timestamp:** 2026-10-24 15:30:05
 
@@ -2183,7 +2194,7 @@ Sources: [configuration](../transformer_runs/tfr_streg_3cls_3heads_p50_L6_alr_20
 
 Sources: [configuration](../transformer_runs/tfr_streg_3cls_3heads_p50_AH8_alr_20261024_153005_638560/regression_config.json), [metrics](../transformer_runs/tfr_streg_3cls_3heads_p50_AH8_alr_20261024_153005_638560/test_metrics.csv).
 
-#### 6.5.13. tfr_streg_3cls_3heads_p50_SEED42_alr_20261024_172957_392570
+#### 7.5.13. tfr_streg_3cls_3heads_p50_SEED42_alr_20261024_172957_392570
 
 **Timestamp:** 2026-10-24 17:29:57
 
@@ -2304,7 +2315,7 @@ Sources: [configuration](../transformer_runs/tfr_streg_3cls_3heads_p50_AH8_alr_2
 
 Sources: [configuration](../transformer_runs/tfr_streg_3cls_3heads_p50_SEED42_alr_20261024_172957_392570/regression_config.json), [metrics](../transformer_runs/tfr_streg_3cls_3heads_p50_SEED42_alr_20261024_172957_392570/test_metrics.csv).
 
-#### 6.5.14. tfr_streg_3cls_3heads_p50_SEED123_alr_20261024_182709_689181
+#### 7.5.14. tfr_streg_3cls_3heads_p50_SEED123_alr_20261024_182709_689181
 
 **Timestamp:** 2026-10-24 18:27:09
 
@@ -2425,7 +2436,7 @@ Sources: [configuration](../transformer_runs/tfr_streg_3cls_3heads_p50_SEED42_al
 
 Sources: [configuration](../transformer_runs/tfr_streg_3cls_3heads_p50_SEED123_alr_20261024_182709_689181/regression_config.json), [metrics](../transformer_runs/tfr_streg_3cls_3heads_p50_SEED123_alr_20261024_182709_689181/test_metrics.csv).
 
-#### 6.5.15. tfr_streg_3cls_3heads_p50_SEED555_alr_20261024_194315_198086
+#### 7.5.15. tfr_streg_3cls_3heads_p50_SEED555_alr_20261024_194315_198086
 
 **Timestamp:** 2026-10-24 19:43:15
 
@@ -2529,41 +2540,41 @@ Sources: [configuration](../transformer_runs/tfr_streg_3cls_3heads_p50_SEED123_a
 
 Sources: [configuration](../transformer_runs/tfr_streg_3cls_3heads_p50_SEED555_alr_20261024_194315_198086/regression_config.json).
 
-## 7. Global chronological index
+## 8. Global chronological index
 
-### 7.1. Run order and approach references
+### 8.1. Run order and approach references
 
 This index preserves the history across approaches. Within October 18, the date-only evaluation is listed first without assigning an exact time. Folder-name microseconds break ties when present; displayed timestamps below use seconds.
 
 | # | Run timestamp | Approach | Run folder |
 | --- | --- | --- | --- |
-| 1 | 2026-10-17 18:38:14 | 3.4: autoencoder / probe | `tfr_aenc_20261017_183814_062427` |
-| 2 | 2026-10-18 (time unspecified) | 3.4: autoencoder / probe | `eval128_20261018` |
-| 3 | 2026-10-18 18:42:32 | 4.3: pretrained regression | `tfr_rhead_20261018_184232_620871` |
-| 4 | 2026-10-18 20:02:21 | 3.4: autoencoder / probe | `tfr_aenc_fixedpe_20261018_200221_799936` |
-| 5 | 2026-10-19 09:25:33 | 4.3: pretrained regression | `tfr_ftune_20261019_092533_380425` |
-| 6 | 2026-10-20 08:50:05 | 4.3: pretrained regression | `tfr_ftune-aenc-1017-1838-rhead1018-1842_20261020_085005_253897` |
-| 7 | 2026-10-20 21:17:42 | 3.4: autoencoder / probe | `tfr_aenc256x4_20261020_211742_472194` |
-| 8 | 2026-10-21 16:27:09 | 3.4: autoencoder / probe | `eval256_20261021_162709_644716` |
-| 9 | 2026-10-21 16:45:08 | 4.3: pretrained regression | `tfr_rhead256_20261021_164508_324466` |
-| 10 | 2026-10-21 21:14:01 | 6.5: STR | `tfr_streg_20261021_211401_713181` |
-| 11 | 2026-10-22 08:46:34 | 6.5: STR | `tfr_streg_3heads_20261022_084634_127322` |
-| 12 | 2026-10-22 18:18:31 | 6.5: STR | `tfr_streg_3heads_p20_20261022_181831_912369` |
-| 13 | 2026-10-22 19:43:47 | 6.5: STR | `tfr_streg_3heads_p50_20261022_194347_843708` |
-| 14 | 2026-10-22 20:32:40 | 6.5: STR | `tfr_streg_3heads_p10_20261022_203240_620235` |
-| 15 | 2026-10-22 21:13:04 | 6.5: STR | `tfr_streg_3heads_p20_20261022_211304_729691` |
-| 16 | 2026-10-24 10:06:08 | 6.5: STR | `tfr_streg_3cls_3heads_p20_20261024_100608_332513` |
-| 17 | 2026-10-24 11:07:49 | 6.5: STR | `tfr_streg_3cls_3heads_p20_alr_20261024_110749_820596` |
-| 18 | 2026-10-24 12:10:05 | 6.5: STR | `tfr_streg_3cls_3heads_p10_alr_20261024_121005_587246` |
-| 19 | 2026-10-24 13:16:03 | 6.5: STR | `tfr_streg_3cls_3heads_p50_alr_20261024_131603_371438` |
-| 20 | 2026-10-24 14:14:35 | 6.5: STR | `tfr_streg_3cls_3heads_p50_L6_alr_20261024_141435_741690` |
-| 21 | 2026-10-24 15:30:05 | 6.5: STR | `tfr_streg_3cls_3heads_p50_AH8_alr_20261024_153005_638560` |
-| 22 | 2026-10-24 17:29:57 | 6.5: STR | `tfr_streg_3cls_3heads_p50_SEED42_alr_20261024_172957_392570` |
-| 23 | 2026-10-24 18:27:09 | 6.5: STR | `tfr_streg_3cls_3heads_p50_SEED123_alr_20261024_182709_689181` |
-| 24 | 2026-10-24 19:43:15 | 6.5: STR | `tfr_streg_3cls_3heads_p50_SEED555_alr_20261024_194315_198086` |
+| 1 | 2026-10-17 18:38:14 | 4.4: autoencoder / probe | `tfr_aenc_20261017_183814_062427` |
+| 2 | 2026-10-18 (time unspecified) | 4.4: autoencoder / probe | `eval128_20261018` |
+| 3 | 2026-10-18 18:42:32 | 5.3: pretrained regression | `tfr_rhead_20261018_184232_620871` |
+| 4 | 2026-10-18 20:02:21 | 4.4: autoencoder / probe | `tfr_aenc_fixedpe_20261018_200221_799936` |
+| 5 | 2026-10-19 09:25:33 | 5.3: pretrained regression | `tfr_ftune_20261019_092533_380425` |
+| 6 | 2026-10-20 08:50:05 | 5.3: pretrained regression | `tfr_ftune-aenc-1017-1838-rhead1018-1842_20261020_085005_253897` |
+| 7 | 2026-10-20 21:17:42 | 4.4: autoencoder / probe | `tfr_aenc256x4_20261020_211742_472194` |
+| 8 | 2026-10-21 16:27:09 | 4.4: autoencoder / probe | `eval256_20261021_162709_644716` |
+| 9 | 2026-10-21 16:45:08 | 5.3: pretrained regression | `tfr_rhead256_20261021_164508_324466` |
+| 10 | 2026-10-21 21:14:01 | 7.5: STR | `tfr_streg_20261021_211401_713181` |
+| 11 | 2026-10-22 08:46:34 | 7.5: STR | `tfr_streg_3heads_20261022_084634_127322` |
+| 12 | 2026-10-22 18:18:31 | 7.5: STR | `tfr_streg_3heads_p20_20261022_181831_912369` |
+| 13 | 2026-10-22 19:43:47 | 7.5: STR | `tfr_streg_3heads_p50_20261022_194347_843708` |
+| 14 | 2026-10-22 20:32:40 | 7.5: STR | `tfr_streg_3heads_p10_20261022_203240_620235` |
+| 15 | 2026-10-22 21:13:04 | 7.5: STR | `tfr_streg_3heads_p20_20261022_211304_729691` |
+| 16 | 2026-10-24 10:06:08 | 7.5: STR | `tfr_streg_3cls_3heads_p20_20261024_100608_332513` |
+| 17 | 2026-10-24 11:07:49 | 7.5: STR | `tfr_streg_3cls_3heads_p20_alr_20261024_110749_820596` |
+| 18 | 2026-10-24 12:10:05 | 7.5: STR | `tfr_streg_3cls_3heads_p10_alr_20261024_121005_587246` |
+| 19 | 2026-10-24 13:16:03 | 7.5: STR | `tfr_streg_3cls_3heads_p50_alr_20261024_131603_371438` |
+| 20 | 2026-10-24 14:14:35 | 7.5: STR | `tfr_streg_3cls_3heads_p50_L6_alr_20261024_141435_741690` |
+| 21 | 2026-10-24 15:30:05 | 7.5: STR | `tfr_streg_3cls_3heads_p50_AH8_alr_20261024_153005_638560` |
+| 22 | 2026-10-24 17:29:57 | 7.5: STR | `tfr_streg_3cls_3heads_p50_SEED42_alr_20261024_172957_392570` |
+| 23 | 2026-10-24 18:27:09 | 7.5: STR | `tfr_streg_3cls_3heads_p50_SEED123_alr_20261024_182709_689181` |
+| 24 | 2026-10-24 19:43:15 | 7.5: STR | `tfr_streg_3cls_3heads_p50_SEED555_alr_20261024_194315_198086` |
 
-### 7.2. Source and maintenance notes
+### 8.2. Source and maintenance notes
 
-Architecture descriptions were checked against [train_spectrum_autoencoder.py](train_spectrum_autoencoder.py), [train_stellar_regression_head.py](train_stellar_regression_head.py) and [train_stellar_streg.py](train_stellar_streg.py). Each experiment record links its saved configuration and available metrics. Historical configuration blocks retain their original recorded values; source-code explanations describe the implementation inspected for this revision.
+The shared components are defined in [train_stellar_base.py](train_stellar_base.py). Architecture descriptions were checked against [train_spectrum_autoencoder.py](train_spectrum_autoencoder.py), [train_stellar_regression_head.py](train_stellar_regression_head.py) and [train_stellar_streg.py](train_stellar_streg.py). Each experiment record links its saved configuration and available metrics. Historical configuration blocks retain their original recorded values; source-code explanations describe the implementation inspected for this revision.
 
 When adding runs, update the appropriate approach's experiment records, the STR variation matrix if relevant, and the global index. Preserve the distinction between unavailable results and completed outcomes. Selection rationales inferred from metrics should remain identified as interpretations unless an original experimental rationale is available.

@@ -18,17 +18,14 @@ import torch
 from torch import nn
 from torch.utils.tensorboard import SummaryWriter
 
-from train_spectrum_autoencoder import (
+from train_stellar_base import (
     LR_ARGUMENTS, MODEL_CONFIG, RUNS, SEED, TARGETS, UNITS, SpectrumEncoder, add_data_arguments,
-    add_lr_arguments, choose_device, file_sha256, layer_run_prefix, learning_rates, load_prepared_data,
-    lr_run_prefix, make_lr_scheduler, prepare_output, record_best_learning_rates,
-    regression_rows, save_csv, save_json, seed_everything, seed_run_prefix, step_lr_scheduler,
-    target_values, validate_lr_arguments,
-)
-from train_stellar_regression_head import (
-    MLP_PREDICTION_LABEL, encoder_digest, evaluate_finetuned, find_mlp_run, make_regression_head,
-    log_validation_mae, mlp_baseline_rows, plot_predictions, regression_spectrum_loader,
-    train_finetune_epoch,
+    add_lr_arguments, choose_device, file_sha256, layer_run_prefix, learning_rates,
+    load_prepared_data, lr_run_prefix, make_lr_scheduler, prepare_output,
+    record_best_learning_rates, regression_rows, save_csv, save_json, seed_everything,
+    seed_run_prefix, step_lr_scheduler, target_values, validate_lr_arguments, MLP_PREDICTION_LABEL,
+    encoder_digest, evaluate_finetuned, find_mlp_run, make_regression_head, log_validation_mae,
+    mlp_baseline_rows, plot_predictions, regression_spectrum_loader, train_finetune_epoch,
 )
 
 

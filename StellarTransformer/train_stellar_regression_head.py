@@ -6,7 +6,6 @@ Use --fine-tune to jointly train the encoder and head directly on spectra.
 """
 
 import argparse
-import hashlib
 import json
 from datetime import datetime
 from pathlib import Path
@@ -23,49 +22,22 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 from torch.utils.tensorboard import SummaryWriter
 
-# Sharing Stage 1 utilities preserves the encoder, split handling, and target order.
-from train_spectrum_autoencoder import (
-    ROOT, RUNS, SEED, TARGETS, UNITS, SpectrumDataset, SpectrumEncoder,
-    add_data_arguments, add_lr_arguments, autocast_context, choose_device,
-    extract_latents, file_sha256, learning_rates, load_autoencoder, load_prepared_data,
-    lr_run_prefix, make_lr_scheduler, make_spectrum_loader, prepare_output,
-    record_best_learning_rates, regression_rows, save_csv, save_json, seed_everything, seed_run_prefix,
-    step_lr_scheduler, target_values, validate_lr_arguments,
+# Shared encoder, split handling, target order and regression helpers.
+from train_stellar_base import (
+    ROOT, RUNS, SEED, TARGETS, UNITS, SpectrumDataset, SpectrumEncoder, add_data_arguments,
+    add_lr_arguments, autocast_context, choose_device, extract_latents, file_sha256,
+    learning_rates, load_prepared_data, lr_run_prefix, make_lr_scheduler, make_spectrum_loader,
+    prepare_output, record_best_learning_rates, regression_rows, save_csv, save_json,
+    seed_everything, seed_run_prefix, step_lr_scheduler, target_values, validate_lr_arguments,
+    MLP_BASELINE, MLP_PREDICTION_LABEL, make_regression_head, encoder_digest, find_mlp_run,
+    mlp_baseline_rows, log_validation_mae, RegressionSpectrumDataset, regression_spectrum_loader,
+    train_finetune_epoch, evaluate_finetuned, plot_predictions,
 )
+from train_spectrum_autoencoder import load_autoencoder
 
 
 # Spectrum encoding uses --batch-size; this small head can use larger batches.
 HEAD_BATCH_SIZE = 256
-
-# Rounded reference results supplied for comparisons; updated predictions are unavailable.
-MLP_BASELINE = {
-    'Teff': {'MAE': 52.485, 'R2': 0.987},
-    'FeH': {'MAE': 0.085, 'R2': 0.945},
-    'logg': {'MAE': 0.126, 'R2': 0.860},
-}
-MLP_PREDICTION_LABEL = 'MLP saved predictions (older run)'
-
-
-
-def make_regression_head(latent_dim=128):
-    """Map encoder representations to standardized targets."""
-    return nn.Sequential(
-        nn.Linear(latent_dim, 64),
-        nn.GELU(),
-        nn.Linear(64, 32),
-        nn.GELU(),
-        nn.Linear(32, 3),
-    )
-
-
-def encoder_digest(encoder):
-    # Fingerprint parameter names and values before and after head training.
-    # This checks the in-memory encoder in addition to the source checkpoint file.
-    digest = hashlib.sha256()
-    for name, value in encoder.state_dict().items():
-        digest.update(name.encode())
-        digest.update(value.detach().cpu().contiguous().numpy().tobytes())
-    return digest.hexdigest()
 
 
 def load_initial_head(path, device, data, checkpoint_hash, encoder_hash):
@@ -103,83 +75,6 @@ def load_initial_head(path, device, data, checkpoint_hash, encoder_hash):
         'head_checkpoint_sha256': file_sha256(path),
         'head_checkpoint_best_epoch': checkpoint['epoch'],
     }
-
-
-def find_mlp_run(data, requested_run):
-    """Select the newest timestamped baseline, then require matching splits."""
-
-    # Timestamped names determine recency; never fall back to an older run.
-    if requested_run is None:
-        candidates = sorted(run for run in (ROOT.parent / 'runs').glob('mlp_*')
-                            if run.is_dir())
-        if not candidates:
-            raise FileNotFoundError(f'No MLP run directories in {ROOT.parent / "runs"}.')
-        run = candidates[-1]
-    else:
-        run = requested_run
-
-    # Inspect split IDs only; test predictions remain unopened until final evaluation.
-    for name in ['split_ids.npz', 'test_predictions.npz']:
-        if not (run / name).is_file():
-            raise FileNotFoundError(f'Selected MLP run is missing {name}: {run}')
-
-    digest = hashlib.sha256()
-    with np.load(run / 'split_ids.npz', allow_pickle=False) as saved:
-        if not {'train', 'validation', 'test'}.issubset(saved.files):
-            raise ValueError(f'MLP split IDs need train, validation, and test: {run}')
-        for name in ['train', 'validation', 'test']:
-            digest.update(name.encode())
-            digest.update(saved[name].astype('<i8').tobytes())
-    if digest.hexdigest() != data['provenance']['split_sha256']:
-        raise ValueError(f'Selected MLP run has different dataset splits: {run}')
-    print('MLP saved predictions:', run.resolve(), flush=True)
-    print('MLP comparison metrics: supplied rounded MAE/R2 reference; RMSE unavailable. '
-          'Saved prediction/residual plots use the older run.', flush=True)
-    return run.resolve()
-
-
-def mlp_baseline_rows(run, row_ids, actual, return_predictions=False):
-    """Return supplied reference metrics and optionally aligned older predictions."""
-
-    # Compare existing predictions without retraining the MLP or changing its files.
-    with np.load(run / 'test_predictions.npz', allow_pickle=False) as saved:
-        required = {'row_ids', 'actual', 'predicted'}
-        if not required.issubset(saved.files):
-            raise ValueError(f'MLP predictions need keys {sorted(required)}.')
-        saved_ids = saved['row_ids']
-        if len(np.unique(saved_ids)) != len(saved_ids):
-            raise ValueError('MLP prediction row IDs are duplicated.')
-
-        # Align by original row ID so differences in saved ordering cannot
-        # accidentally pair one star's prediction with another star's targets.
-        positions = {int(row_id): index for index, row_id in enumerate(saved_ids)}
-        if any(int(row_id) not in positions for row_id in row_ids):
-            raise ValueError('MLP predictions do not cover the requested test rows.')
-        indices = np.array([positions[int(row_id)] for row_id in row_ids])
-        baseline_actual = saved['actual'][indices].astype(np.float64)
-        predicted = saved['predicted'][indices].astype(np.float64)
-
-    # Identical IDs are insufficient if the prepared labels have since changed.
-    if not np.allclose(actual, baseline_actual, rtol=1e-7, atol=1e-6):
-        raise ValueError('MLP saved test targets do not match the current prepared labels.')
-    # Keep historical predictions for plotting only. Do not attribute their RMSE
-    # to the improved reference, or recompute its rounded metrics on smoke subsets.
-    rows = [
-        {'method': 'MLP_baseline', 'split': 'test', 'target': target, 'unit': unit,
-         **MLP_BASELINE[target], 'RMSE': float('nan')}
-        for target, unit in zip(TARGETS, UNITS)
-    ]
-    return (rows, predicted) if return_predictions else rows
-
-
-
-def log_validation_mae(writer, data, standardized_predictions, epoch):
-    """Log per-target validation MAE in physical units, matching Frozen LLM tags."""
-    predicted = standardized_predictions.astype(np.float64) * data['scale'] + data['mean']
-    actual = target_values(data, 'validation')
-    rows = regression_rows(actual, predicted, 'transformer', split='validation')
-    for row in rows:
-        writer.add_scalar(f'epoch/val_MAE_{row["target"]}', row['MAE'], epoch)
 
 
 def head_loader(features, targets, batch_size, seed, shuffle):
@@ -231,77 +126,6 @@ def train_head_epoch(head, loader, optimizer, device):
     return loss_sum / n_rows
 
 
-class RegressionSpectrumDataset(SpectrumDataset):
-    """Pair each saved spectrum row with its aligned standardized targets."""
-
-    def __init__(self, spectra, row_ids, targets):
-        super().__init__(spectra, row_ids)
-        if targets.shape != (len(row_ids), 3):
-            raise ValueError('Targets must align with spectrum row IDs.')
-        self.targets = torch.from_numpy(targets)
-
-    def __getitem__(self, index):
-        return super().__getitem__(index), self.targets[index]
-
-
-def regression_spectrum_loader(data, split, batch_size, device, seed, shuffle=False):
-    actual = target_values(data, split)
-    targets = ((actual - data['mean']) / data['scale']).astype(np.float32)
-    if not np.isfinite(targets).all():
-        raise ValueError(f'Nonfinite standardized targets in {split}.')
-    dataset = RegressionSpectrumDataset(data['X'], data['splits'][split], targets)
-    return DataLoader(
-        dataset, batch_size=batch_size, shuffle=shuffle, num_workers=0,
-        pin_memory=device.type == 'cuda', generator=torch.Generator().manual_seed(seed),
-    )
-
-
-def train_finetune_epoch(encoder, head, loader, optimizer, scaler, device, max_grad_norm):
-    encoder.train()
-    head.train()
-    parameters = list(encoder.parameters()) + list(head.parameters())
-    loss_sum, n_rows, successful_steps = 0.0, 0, 0
-    for spectra, targets in loader:
-        spectra = spectra.to(device, non_blocking=True)
-        targets = targets.to(device, non_blocking=True)
-        optimizer.zero_grad(set_to_none=True)
-        with autocast_context(device):
-            predictions = head(encoder(spectra))
-            loss = nn.functional.mse_loss(predictions.float(), targets)
-        if not torch.isfinite(loss):
-            raise ValueError('Nonfinite fine-tuning loss.')
-        scaler.scale(loss).backward()
-        scaler.unscale_(optimizer)
-        nn.utils.clip_grad_norm_(parameters, max_grad_norm, error_if_nonfinite=device.type != 'cuda')
-        previous_scale = scaler.get_scale()
-        scaler.step(optimizer)
-        scaler.update()
-        successful_steps += int(scaler.get_scale() >= previous_scale)
-        loss_sum += loss.item() * len(spectra)
-        n_rows += len(spectra)
-    if successful_steps == 0:
-        raise RuntimeError('All fine-tuning optimizer steps were skipped.')
-    return loss_sum / n_rows, successful_steps
-
-
-def evaluate_finetuned(encoder, head, loader, device):
-    encoder.eval()
-    head.eval()
-    predictions = []
-    squared_error, n_values = 0.0, 0
-    with torch.inference_mode():
-        for spectra, targets in loader:
-            with autocast_context(device):
-                predicted = head(encoder(spectra.to(device, non_blocking=True)))
-            values = predicted.float().cpu()
-            if not torch.isfinite(values).all():
-                raise ValueError('Nonfinite fine-tuned predictions.')
-            squared_error += (values.double() - targets.double()).square().sum().item()
-            n_values += targets.numel()
-            predictions.append(values.numpy())
-    return squared_error / n_values, np.concatenate(predictions)
-
-
 def load_finetuned_model(path, device):
     """Restore both components for inference without the source autoencoder file."""
     checkpoint = torch.load(path, map_location='cpu', weights_only=True)
@@ -314,21 +138,6 @@ def load_finetuned_model(path, device):
     encoder.load_state_dict(checkpoint['encoder_state'], strict=True)
     head.load_state_dict(checkpoint['head_state'], strict=True)
     return encoder.to(device).eval(), head.to(device).eval(), checkpoint
-
-
-def plot_predictions(actual, predicted, rows, path):
-    # Plot each target in its physical units. Perfect predictions lie on the
-    # diagonal; the displayed metrics correspond to the selected Transformer model.
-    fig, axes = plt.subplots(1, 3, figsize=(14, 4), constrained_layout=True)
-    for j, (ax, target, unit) in enumerate(zip(axes, TARGETS, UNITS)):
-        ax.scatter(actual[:, j], predicted[:, j], s=4, alpha=0.3)
-        limits = [min(actual[:, j].min(), predicted[:, j].min()),
-                  max(actual[:, j].max(), predicted[:, j].max())]
-        ax.plot(limits, limits, 'k--', lw=1)
-        ax.set(xlabel=f'Actual {target} ({unit})', ylabel=f'Predicted {target} ({unit})',
-               title=f'MAE={rows[j]["MAE"]:.3f}, R²={rows[j]["R2"]:.3f}')
-    fig.savefig(path, dpi=160)
-    plt.close(fig)
 
 
 def save_error_comparison(actual, predicted, baseline, row_ids, rows, output,
