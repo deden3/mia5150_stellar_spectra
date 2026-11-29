@@ -419,24 +419,35 @@ def run_contamination(X_test, actual, row_ids, predictors, output,
     return results
 
 
-def contamination_sweep_scores(rows, end_percent=100):
-    """Integrate mean target ratios over the specified range, normalized by its width."""
+def contamination_sweep_scores(rows, end_percent=100, include_targets=False):
+    """Integrate metric ratios over the sweep; optionally include each target."""
     scores = []
     for name in dict.fromkeys(row['method'] for row in rows):
         selected = [row for row in rows if row['method'] == name]
         steps = np.array(sorted({float(row['contamination_percent']) for row in selected}))
         if len(steps) < 2 or steps[0] != 0 or steps[-1] != end_percent:
             raise ValueError(f'Sweep scores require the complete 0–{end_percent}% range.')
-        for metric in ['MAE', 'RMSE', 'R2']:
-            averages = np.array([
-                np.mean([float(row[f'{metric}_ratio']) for row in selected
-                         if float(row['contamination_percent']) == step])
-                for step in steps
-            ])
-            # Explicit trapezoidal integration also supports older NumPy versions.
-            area = np.sum(np.diff(steps) * (averages[:-1] + averages[1:]) / 2)
-            scores.append({'method': name, 'metric': metric,
-                           'sweep_score': float(area / end_percent)})
+        targets = [None, *TARGETS] if include_targets else [None]
+        for target in targets:
+            target_rows = selected if target is None else [
+                row for row in selected if row['target'] == target
+            ]
+            target_steps = {float(row['contamination_percent']) for row in target_rows}
+            if target_steps != set(steps):
+                raise ValueError(f'Missing sweep levels for {name}, {target}.')
+            for metric in ['MAE', 'RMSE', 'R2']:
+                averages = np.array([
+                    np.mean([float(row[f'{metric}_ratio']) for row in target_rows
+                             if float(row['contamination_percent']) == step])
+                    for step in steps
+                ])
+                # Explicit trapezoidal integration also supports older NumPy versions.
+                area = np.sum(np.diff(steps) * (averages[:-1] + averages[1:]) / 2)
+                score = {'method': name, 'metric': metric,
+                         'sweep_score': float(area / end_percent)}
+                if include_targets:
+                    score['target'] = target if target is not None else 'mean'
+                scores.append(score)
     return scores
 
 
@@ -506,11 +517,12 @@ def plot_contamination(rows, model_names, path, show=True,
     """Plot target ratios and their arithmetic mean for each metric and model."""
     if len(model_names) > 3:
         raise ValueError('The comparison figure supports up to three models.')
-    fig, axes = plt.subplots(3, len(model_names), figsize=(5.4 * len(model_names), 11), sharex=True,
+    metrics = ['MAE', 'R2']
+    fig, axes = plt.subplots(len(metrics), len(model_names),
+                             figsize=(5.4 * len(model_names), 8), sharex=True,
                              sharey='row', constrained_layout=True, squeeze=False)
-    metrics = ['MAE', 'RMSE', 'R2']
-    scores = {(row['method'], row['metric']): row['sweep_score']
-              for row in contamination_sweep_scores(rows, end_percent)}
+    scores = {(row['method'], row['metric'], row['target']): row['sweep_score']
+              for row in contamination_sweep_scores(rows, end_percent, include_targets=True)}
     for column in range(len(model_names)):
         name = model_names[column] if column < len(model_names) else None
         axes[0, column].set_title(name or f'Model {column + 1} (reserved)')
@@ -522,7 +534,7 @@ def plot_contamination(rows, model_names, path, show=True,
             if column == 0:
                 label = r'$R^2$' if metric == 'R2' else metric
                 ax.set_ylabel(f'{label} / clean {label}')
-            if row_index == 2:
+            if row_index == len(metrics) - 1:
                 ax.set_xlabel('Contaminated flux bins (%)')
             if name is None:
                 ax.text(0.5, 0.5, 'Reserved for another model',
@@ -542,7 +554,10 @@ def plot_contamination(rows, model_names, path, show=True,
             ]
             ax.plot(steps, average_ratios, color='black', linewidth=2.2,
                     linestyle='--', label='Arithmetic mean (3 targets)')
-            ax.text(0.03, 0.97, f'Sweep score: {scores[name, metric]:.3f}',
+            score_lines = [f'Average: {scores[name, metric, "mean"]:.3f}']
+            for target in TARGETS:
+                score_lines.append(f'{target}: {scores[name, metric, target]:.3f}')
+            ax.text(0.03, 0.97, 'Sweep scores\n' + '\n'.join(score_lines),
                     transform=ax.transAxes, va='top', fontsize=9,
                     bbox={'facecolor': 'white', 'alpha': 0.8, 'edgecolor': 'none'})
             ax.legend(fontsize=9, loc='lower left' if metric == 'R2' else 'lower right')
@@ -555,7 +570,7 @@ def plot_contamination(rows, model_names, path, show=True,
                 '<!doctype html><title>Contamination comparison</title>'
                 '<body style="margin:0;background:white">'
                 f'<img src="{path.name}" style="width:100%;height:auto" '
-                'alt="3 by 3 contamination comparison"></body>', encoding='utf-8',
+                'alt="MAE and R-squared contamination comparison"></body>', encoding='utf-8',
             )
             webbrowser.open(page.resolve().as_uri())
         else:
