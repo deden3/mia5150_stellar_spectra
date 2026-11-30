@@ -419,8 +419,11 @@ def run_contamination(X_test, actual, row_ids, predictors, output,
     return results
 
 
-def contamination_sweep_scores(rows, end_percent=100, include_targets=False):
-    """Integrate metric ratios over the sweep; optionally include each target."""
+def contamination_sweep_scores(rows, end_percent=100, include_targets=False, score_percent=None):
+    """Integrate ratios over 0–score_percent, interpolating an unmeasured endpoint."""
+    score_end = end_percent if score_percent is None else score_percent
+    if not np.isfinite(score_end) or not 0 < score_end <= end_percent:
+        raise ValueError('Sweep score endpoint must be positive and within the measured range.')
     scores = []
     for name in dict.fromkeys(row['method'] for row in rows):
         selected = [row for row in rows if row['method'] == name]
@@ -442,9 +445,11 @@ def contamination_sweep_scores(rows, end_percent=100, include_targets=False):
                     for step in steps
                 ])
                 # Explicit trapezoidal integration also supports older NumPy versions.
-                area = np.sum(np.diff(steps) * (averages[:-1] + averages[1:]) / 2)
+                score_steps = np.append(steps[steps < score_end], score_end)
+                score_ratios = np.interp(score_steps, steps, averages)
+                area = np.sum(np.diff(score_steps) * (score_ratios[:-1] + score_ratios[1:]) / 2)
                 score = {'method': name, 'metric': metric,
-                         'sweep_score': float(area / end_percent)}
+                         'sweep_score': float(area / score_end)}
                 if include_targets:
                     score['target'] = target if target is not None else 'mean'
                 scores.append(score)
@@ -513,7 +518,7 @@ def run_noise_reference(X_test, actual, row_ids, predictors, clean_predictions,
 
 def plot_contamination(rows, model_names, path, show=True,
                        title='Cumulative outlier contamination: metric ratios to clean baselines',
-                       end_percent=100):
+                       end_percent=100, score_percent=None):
     """Plot target ratios and their arithmetic mean for each metric and model."""
     if len(model_names) > 3:
         raise ValueError('The comparison figure supports up to three models.')
@@ -523,6 +528,10 @@ def plot_contamination(rows, model_names, path, show=True,
                              sharey='row', constrained_layout=True, squeeze=False)
     scores = {(row['method'], row['metric'], row['target']): row['sweep_score']
               for row in contamination_sweep_scores(rows, end_percent, include_targets=True)}
+    if score_percent is not None:
+        extra_scores = {(row['method'], row['metric'], row['target']): row['sweep_score']
+                        for row in contamination_sweep_scores(
+                            rows, end_percent, include_targets=True, score_percent=score_percent)}
     for column in range(len(model_names)):
         name = model_names[column] if column < len(model_names) else None
         axes[0, column].set_title(name or f'Model {column + 1} (reserved)')
@@ -557,8 +566,12 @@ def plot_contamination(rows, model_names, path, show=True,
             score_lines = [f'Average: {scores[name, metric, "mean"]:.3f}']
             for target in TARGETS:
                 score_lines.append(f'{target}: {scores[name, metric, target]:.3f}')
-            ax.text(0.03, 0.97, 'Sweep scores\n' + '\n'.join(score_lines),
-                    transform=ax.transAxes, va='top', fontsize=9,
+            if score_percent is not None:
+                score_lines.extend(['', f'Average {score_percent:g}%: {extra_scores[name, metric, "mean"]:.3f}'])
+                for target in TARGETS:
+                    score_lines.append(f'{target} {score_percent:g}%: {extra_scores[name, metric, target]:.3f}')
+            ax.text(0.97, 0.97, 'Sweep scores\n' + '\n'.join(score_lines),
+                    transform=ax.transAxes, ha='right', va='top', fontsize=9,
                     bbox={'facecolor': 'white', 'alpha': 0.8, 'edgecolor': 'none'})
             ax.legend(fontsize=9, loc='lower left' if metric == 'R2' else 'lower right')
     fig.suptitle(title, fontsize=14)

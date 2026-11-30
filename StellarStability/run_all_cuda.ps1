@@ -9,3 +9,6 @@ python StellarStability/compare_contamination_methods.py --experiment fills --ma
 
 # Dmitri's five-pixel blocks: same four replacements; 0–30%.
 python StellarStability/compare_contamination_methods.py --experiment fills --mask-pattern blocks --fills zero one interpolation outliers --models MLP Transformer LLM --device cuda --llm-batch-size 16 --output StellarStability/all_models_block_fills_20261105
+
+
+

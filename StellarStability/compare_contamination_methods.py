@@ -86,15 +86,22 @@ def fill_masked(spectra, mask, method, outliers=None):
     return filled
 
 
-def summarize_fills(output, model_names, fills=FILLS, mask_pattern='random'):
+def summarize_fills(output, model_names, fills=FILLS, mask_pattern='random', score_percent=None):
     """Save per-target sensitivity summaries and an absolute-MAE overlay."""
     fig, axes = stability.plt.subplots(3, len(model_names), figsize=(5.4 * len(model_names), 10),
                                       sharex=True, sharey='row', squeeze=False,
                                       constrained_layout=True)
     summaries = []
+    extra_labels = {}
     for fill in fills:
         with (output / fill / 'metrics.csv').open() as handle:
             rows = list(csv.DictReader(handle))
+        if score_percent is not None:
+            end_percent = max(float(row['contamination_percent']) for row in rows)
+            extra_scores = {(row['method'], row['target']): row['sweep_score']
+                            for row in stability.contamination_sweep_scores(
+                                rows, end_percent, include_targets=True, score_percent=score_percent)
+                            if row['metric'] == 'MAE'}
         for column, model in enumerate(model_names):
             for index, target in enumerate(stability.TARGETS):
                 selected = [r for r in rows if r['method'] == model and r['target'] == target]
@@ -118,14 +125,25 @@ def summarize_fills(output, model_names, fills=FILLS, mask_pattern='random'):
                     ax.set_xlabel('Masked flux bins (%)')
                 ax.grid(alpha=0.25)
                 ax.legend()
+                if score_percent is not None:
+                    extra_labels.setdefault((index, column), []).append(
+                        f'{fill}, {target} {score_percent:g}%: {extra_scores[model, target]:.3f}',
+                    )
+    if score_percent is not None:
+        for (index, column), labels in extra_labels.items():
+            axes[index, column].text(
+                0.97, 0.97, f'Sweep scores (0–{score_percent:g}%)\n' + '\n'.join(labels),
+                transform=axes[index, column].transAxes, ha='right', va='top', fontsize=9,
+                bbox={'facecolor': 'white', 'alpha': 0.8, 'edgecolor': 'none'},
+            )
     fig.suptitle(f'Identical {mask_pattern} masks: absolute MAE by filling method')
     fig.savefig(output / 'absolute_mae_comparison.png', dpi=180)
     stability.plt.close(fig)
     stability.save_rows(output / 'fill_summary.csv', summaries)
-    plot_average_fill_comparison(output, model_names, fills, mask_pattern)
+    plot_average_fill_comparison(output, model_names, fills, mask_pattern, score_percent)
 
 
-def plot_average_fill_comparison(output, model_names, fills, mask_pattern):
+def plot_average_fill_comparison(output, model_names, fills, mask_pattern, score_percent=None):
     """Overlay filling methods using the mean of three clean-normalized targets."""
     model_names = [name for name in ['MLP', 'Transformer', 'LLM'] if name in model_names]
     metrics = ['MAE', 'R2']
@@ -134,6 +152,7 @@ def plot_average_fill_comparison(output, model_names, fills, mask_pattern):
         sharex=True, sharey='row', squeeze=False, constrained_layout=True,
     )
     score_labels = {}
+    extra_labels = {}
     averages = []
     for fill in fills:
         with (output / fill / 'metrics.csv').open() as handle:
@@ -141,6 +160,10 @@ def plot_average_fill_comparison(output, model_names, fills, mask_pattern):
         end_percent = max(float(row['contamination_percent']) for row in rows)
         scores = {(row['method'], row['metric']): row['sweep_score']
                   for row in stability.contamination_sweep_scores(rows, end_percent)}
+        if score_percent is not None:
+            extra_scores = {(row['method'], row['metric']): row['sweep_score']
+                            for row in stability.contamination_sweep_scores(
+                                rows, end_percent, score_percent=score_percent)}
         for column, model in enumerate(model_names):
             selected = [row for row in rows if row['method'] == model]
             levels = sorted({float(row['contamination_percent']) for row in selected})
@@ -162,6 +185,10 @@ def plot_average_fill_comparison(output, model_names, fills, mask_pattern):
                 score_labels.setdefault((row_index, column), []).append(
                     f'{fill}: {scores[model, metric]:.3f}',
                 )
+                if score_percent is not None:
+                    extra_labels.setdefault((row_index, column), []).append(
+                        f'{fill}, Average {score_percent:g}%: {extra_scores[model, metric]:.3f}',
+                    )
     for column, model in enumerate(model_names):
         axes[0, column].set_title('STR' if model == 'Transformer' else model)
         for row_index, metric in enumerate(metrics):
@@ -173,14 +200,47 @@ def plot_average_fill_comparison(output, model_names, fills, mask_pattern):
                 ax.set_ylabel(f'Mean {label} / clean {label}')
             if row_index == 1:
                 ax.set_xlabel('Contaminated flux bins (%)')
-            ax.text(0.03, 0.97, 'Sweep scores\n' + '\n'.join(score_labels[row_index, column]),
-                    transform=ax.transAxes, va='top', fontsize=9,
+            labels = score_labels[row_index, column].copy()
+            if score_percent is not None:
+                labels.extend(['', *extra_labels[row_index, column]])
+            ax.text(0.97, 0.97, 'Sweep scores\n' + '\n'.join(labels),
+                    transform=ax.transAxes, ha='right', va='top', fontsize=9,
                     bbox={'facecolor': 'white', 'alpha': 0.8, 'edgecolor': 'none'})
             ax.legend(loc='lower left' if metric == 'R2' else 'lower right')
     fig.suptitle(f'Identical {mask_pattern} masks: mean ratios across Teff, FeH, and logg')
     fig.savefig(output / 'average_ratio_comparison.png', dpi=180)
-    stability.plt.close(fig)
     stability.save_rows(output / 'average_fill_ratios.csv', averages)
+
+    # Reuse the layout to show the integrated score up to each contamination level.
+    sweep_rows = []
+    for column, model in enumerate(model_names):
+        for row_index, metric in enumerate(metrics):
+            ax = axes[row_index, column]
+            for line in ax.lines:
+                fill = line.get_label()
+                if fill not in fills:
+                    continue  # Keep the clean-baseline reference line at 1.
+                levels = np.asarray(line.get_xdata(), dtype=float)
+                ratios = np.asarray(line.get_ydata(), dtype=float)
+                areas = np.cumsum(np.diff(levels) * (ratios[:-1] + ratios[1:]) / 2)
+                # At 0%, use the clean ratio (the limiting score), avoiding 0/0.
+                sweep_scores = np.concatenate(([ratios[0]], areas / levels[1:]))
+                line.set_ydata(sweep_scores)
+                for level, score in zip(levels, sweep_scores):
+                    sweep_rows.append({'fill': fill, 'model': model, 'metric': metric,
+                                       'contamination_percent': float(level),
+                                       'sweep_score': float(score)})
+            ax.relim()
+            ax.autoscale_view(scalex=False)
+            if column == 0:
+                label = r'$R^2$' if metric == 'R2' else metric
+                ax.set_ylabel(f'Sweep score of mean {label} / clean {label}')
+            if row_index == 1:
+                ax.set_xlabel('Sweep endpoint: contamination (%)')
+    fig.suptitle(f'Identical {mask_pattern} masks: average-parameter sweep scores from 0% to endpoint')
+    fig.savefig(output / 'sweep_score_comparison.png', dpi=180)
+    stability.plt.close(fig)
+    stability.save_rows(output / 'sweep_score_comparison.csv', sweep_rows)
 
 
 def load_predictors(row_ids, device, model_names=('MLP', 'Transformer'), actual=None,
@@ -248,7 +308,7 @@ def summarize_inference_timings(output, clean_timings, methods):
 
 
 def run_method(method, spectra, actual, predictors, clean, baseline, mask_steps, device, output,
-               levels=LEVELS, outliers=None, mask_pattern='random', seed=SEED):
+               levels=LEVELS, outliers=None, mask_pattern='random', seed=SEED, score_percent=None):
     folder = output / method
     folder.mkdir()
     if method not in FILL_CHOICES:
@@ -290,11 +350,19 @@ def run_method(method, spectra, actual, predictors, clean, baseline, mask_steps,
 
     scores = stability.contamination_sweep_scores(rows, levels[-1], include_targets=True)
     stability.save_rows(folder / 'scores.csv', scores)
+    if score_percent is not None:
+        extra_scores = stability.contamination_sweep_scores(
+            rows, levels[-1], include_targets=True, score_percent=score_percent,
+        )
+        stability.save_rows(folder / 'additional_scores.csv', [
+            dict(row, score_end_percent=score_percent) for row in extra_scores
+        ])
     stability.plot_contamination(
         rows, list(predictors), folder / 'comparison.png', show=False,
         title=(f'{mask_pattern} masks / {method}' if method in FILL_CHOICES else method)
               + ': degradation relative to clean baseline',
         end_percent=levels[-1],
+        score_percent=score_percent,
     )
     return scores
 
@@ -316,6 +384,9 @@ def main():
     parser.add_argument('--llm-batch-size', type=int, default=16)
     parser.add_argument('--seed', type=int, default=SEED,
                         help='Nonnegative seed for contamination positions and values (default: 42)')
+    parser.add_argument('--sweep-score-percent', type=float,
+                        help='Add sweep scores over 0–X%% to all plots; X must be within the sweep. '
+                             'Unmeasured endpoints are linearly interpolated. Default: no extra scores.')
     args = parser.parse_args()
     if args.seed < 0:
         parser.error('--seed must be nonnegative')
@@ -328,6 +399,10 @@ def main():
     methods = list(dict.fromkeys(args.fills or FILLS)) if args.experiment == 'fills' else METHODS
     args.models = list(dict.fromkeys(args.models))
     levels = list(range(31)) if args.experiment == 'fills' else LEVELS
+    if args.sweep_score_percent is not None and (
+            not np.isfinite(args.sweep_score_percent)
+            or not 0 < args.sweep_score_percent <= levels[-1]):
+        parser.error(f'--sweep-score-percent must be greater than 0 and at most {levels[-1]}')
     output.mkdir(parents=True, exist_ok=False)
     started = time.time()
     torch.set_num_threads(4)
@@ -344,6 +419,7 @@ def main():
                                               args.llm_backbone, args.llm_batch_size, args.llm_checkpoint)
     metadata = {
         'status': 'running', 'seed': args.seed, 'levels': levels, 'methods': methods,
+        'additional_sweep_score_percent': args.sweep_score_percent,
         'experiment': args.experiment,
         'masking': 'cumulative; random pixels independent per row ID; five-pixel blocks shared across rows',
         'mask_pattern': mask_pattern if args.experiment == 'fills' else 'per contamination method',
@@ -399,14 +475,15 @@ def main():
     all_scores = []
     for method_index, method in enumerate(methods):
         scores = run_method(method, spectra, actual, predictors, clean, baseline, mask_steps, device,
-                            output, levels, outliers, mask_pattern, seed=args.seed)
+                            output, levels, outliers, mask_pattern, seed=args.seed,
+                            score_percent=args.sweep_score_percent)
         all_scores.extend(dict(row, contamination_method=method) for row in scores)
         stability.save_rows(output / 'all_scores.csv', all_scores)
         timing_summary = summarize_inference_timings(
             output, clean_timings, methods[:method_index + 1],
         )
     if args.experiment == 'fills':
-        summarize_fills(output, list(predictors), methods, mask_pattern)
+        summarize_fills(output, list(predictors), methods, mask_pattern, args.sweep_score_percent)
     metadata.update(status='completed', elapsed_seconds=time.time() - started)
     write_json(output / 'evaluation_config.json', metadata)
     write_json(output / 'progress.json', {'status': 'completed', 'elapsed_seconds': metadata['elapsed_seconds']})
