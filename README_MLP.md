@@ -75,6 +75,12 @@ stellar targets together. The inherited row split may contain repeated
 observations of a star across splits, and the test set has been inspected during
 previous experiments; these scores are not independent external validation.
 
+## Exploratory MLP masking trial
+
+The [October 2 MLP masking trial](Proposal_RnD/mlp_masking_trial/README.md)
+records David Eden’s early experiment on random missing bins and contiguous
+missing bands using a standalone MLP checkpoint.
+
 ## Compare contamination across MLP, Transformer, and LLM
 
 `StellarStability/compare_contamination_methods.py` evaluates the saved checkpoints
