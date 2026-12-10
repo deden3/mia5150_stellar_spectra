@@ -4,6 +4,12 @@ This project compares a multilayer perceptron (MLP), a supervised Transformer
 regressor, and a frozen large language model (LLM) for predicting effective
 temperature, metallicity, and surface gravity from SDSS DR12 stellar spectra.
 
+## Dataset credit
+
+Our experiments use Bruno S. M. Barreto's 2025 Kaggle dataset,
+[SDSS DR12 Spectra with Atmospheric Parameters](https://doi.org/10.34740/kaggle/ds/8522572).
+Thank you to Bruno for preparing and sharing this dataset.
+
 ## Project documentation
 
 1. [Data and preparation](README_DATA.md) explains how to download and explore
